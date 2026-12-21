@@ -1,0 +1,134 @@
+# Release：按 tag（onion-server-v*）或手动触发，构建 onion-server release 二进制，
+# 组装 npm 平台子包目录（@ava-ai/onion-server-<platform>-<arch>，契约见
+# packages/sdk-ts/src/executable.ts 的 PLATFORM_BINARIES）并以 artifact 上传。
+# 不做 npm publish：渠道开通前 artifact 即分发就绪；平台子包版本 = tag 版本，
+# 必须与主包版本严格同步（同一 commit 产物）。
+name: Release
+
+on:
+  push:
+    tags: ["onion-server-v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（semver，如 0.1.0）；tag 触发时忽略，从 tag 名截取"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: win32
+            arch: x64
+            bin: onion-server.exe
+
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: darwin
+            arch: arm64
+            bin: onion-server
+
+          # darwin-x64：在 Apple Silicon runner 上交叉编译（同族 target，clang 原生支持）
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform: darwin
+            arch: x64
+            bin: onion-server
+
+          # linux 构建固定 ubuntu-22.04：压低 glibc 下限（>=2.35），覆盖更多发行版
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux
+            arch: x64
+            bin: onion-server
+
+          # linux-arm64：x64 runner + gnu 交叉工具链；ring/zstd 的 C 构建可识别下方 CC/AR
+          - os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            platform: linux
+            arch: arm64
+            bin: onion-server
+    runs-on: ${{ matrix.os }}
+    # 仅作用于 aarch64-unknown-linux-gnu 目标的交叉编译，其他矩阵项忽略无害
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      CC_AARCH64_UNKNOWN_LINUX_GNU: aarch64-linux-gnu-gcc
+      AR_AARCH64_UNKNOWN_LINUX_GNU: aarch64-linux-gnu-ar
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 linux-arm64 交叉编译器
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: 解析版本号
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          VERSION="$INPUT_VERSION"
+          if [ -z "$VERSION" ] && [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#onion-server-v}"
+          fi
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
+            echo "::error::版本号缺失或非法（期望 semver，如 0.1.0）：'$VERSION'"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "发布版本：$VERSION"
+
+      # 统一带 --target：产物路径固定为 target/<triple>/release/，各平台组装逻辑一致
+      - name: 构建（release）
+        run: cargo build --release --locked --target ${{ matrix.target }} -p onion-server
+
+      - name: 组装平台子包
+        shell: bash
+        env:
+          PKG_NAME: onion-server-${{ matrix.platform }}-${{ matrix.arch }}
+          BIN_NAME: ${{ matrix.bin }}
+          TARGET: ${{ matrix.target }}
+          NPM_PLATFORM: ${{ matrix.platform }}
+          NPM_ARCH: ${{ matrix.arch }}
+        run: |
+          DIR="dist/npm/$PKG_NAME"
+          mkdir -p "$DIR/bin"
+          cp "target/$TARGET/release/$BIN_NAME" "$DIR/bin/"
+          cat > "$DIR/package.json" <<EOF
+          {
+            "name": "@ava-ai/$PKG_NAME",
+            "version": "$VERSION",
+            "description": "onion-server 边车二进制（${NPM_PLATFORM}-${NPM_ARCH}），随 @ava-ai/sdk 以 optionalDependencies 分发。",
+            "license": "MIT",
+            "os": ["${NPM_PLATFORM}"],
+            "cpu": ["${NPM_ARCH}"],
+            "files": ["bin"],
+            "engines": { "node": ">=20" }
+          }
+          EOF
+          echo "== $PKG_NAME =="
+          find "$DIR" -type f
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: onion-server-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/npm/onion-server-${{ matrix.platform }}-${{ matrix.arch }}/
+          if-no-files-found: error

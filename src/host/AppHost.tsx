@@ -1,11 +1,11 @@
 // React 绑定：useSyncExternalStore 订阅注册表版本 + 惰性 surface + 错误边界 + App 管理面板。
 // App 组件一律经 React.lazy 惰性 import（工厂在 setup 时登记），宿主不静态引用任何 App 代码。
-import { Component, Suspense, lazy, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Component, Suspense, lazy, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { registry } from "./registry";
 import { AppIconView, ICON_LG, ICON_SM } from "./app-icon";
 import { getLazy, lazyId, setLazy, clearLazyCache } from "./lazy-cache";
 import { installFromDir, installFromHub, listHub, setEnabled as setEnabledApi, uninstall as uninstallApi, type HubApp } from "./apps";
-import { loadInstalled } from "./loader";
+import { loadInstalled, syncInstalled } from "./loader";
 import type { AppRecord, UserMenuAction, UserMenuItemSpec } from "./types";
 
 function useRegistryVersion(): number {
@@ -344,6 +344,7 @@ export function AppList({
   const [hubErr, setHubErr] = useState<string>();
   /** 应用中心：正在安装的 App id（仅该卡片显示「安装中」，避免全部按钮进入安装态） */
   const [installingId, setInstallingId] = useState<string>();
+  const [syncing, setSyncing] = useState(false);
   /** 卸载确认（AlertDialog）：删除 App 目录不可逆，对话框确认而非一键直删 */
   const [confirmUninstall, setConfirmUninstall] = useState<AppRecord | null>(null);
   const apps = registry.listApps();
@@ -371,6 +372,19 @@ export function AppList({
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, query]);
+
+  /** 增量对齐边车登记表：Agent 经 REST 安装 / 启停 / 卸载后，此处拉取即可见（无需重启宿主） */
+  const sync = useCallback(async () => {
+    setSyncing(true);
+    try {
+      await syncInstalled();
+    } finally {
+      setSyncing(false);
+    }
+  }, []);
+  useEffect(() => {
+    void sync();
+  }, [sync]);
 
   const setEnabled = async (a: AppRecord, enabled: boolean) => {
     setActionErr(undefined);
@@ -473,6 +487,16 @@ export function AppList({
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
+        {tab === "installed" && (
+          <button
+            className="store-install-btn"
+            onClick={() => void sync()}
+            disabled={syncing}
+            title="重新读取边车登记表（发现 Agent 新装的 App）"
+          >
+            {syncing ? "同步中…" : "刷新"}
+          </button>
+        )}
         {tab === "installed" && (
           <button className="store-install-btn" onClick={() => setInstallOpen((v) => !v)} disabled={busy} title="安装 App（产物目录）">
             {installOpen ? "收起" : "安装"}

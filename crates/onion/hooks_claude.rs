@@ -4,12 +4,17 @@
 //! onion 等价）监听 harness 既有扩展点，内核零改动。payload 构造、env、matcher
 //! 模式、typed 决策映射在本桥自持；共享协议见 `hooks/`。
 //!
-//! 支持事件映射（7/30）：
+//! 支持事件映射（9/30）：
 //! - SessionStart      → SessionStarted（detached 观测，上下文注入）
 //! - UserPromptSubmit  → pre_step（deny → Reject）
 //! - PreToolUse        → tool（deny → Deny）
 //! - PostToolUse       → tool_post（block + feedback + context 注入）
 //! - Stop              → turn_stopping（deny → steer 强制继续）
+//! - SessionEnd        → SessionEnd durable（detached 观测转发）
+//! - Notification      → StateChanged live（detached 观测转发）
+//! - ConfigChange      → 宿主显式触发（`emit_config_change`）
+//! - CwdChanged        → WorkingDir / WorktreeChange durable（detached 转发）
+//! - FileChanged       → WorkspaceChanged durable（detached 转发）
 //! - SubagentStart/Stop→ 预留扩展点（onion 无子 agent，仅记录）
 //!
 //! 设计文档：`ava/docs/ava-core/plan/onion-command-hooks-implementation.md`。
@@ -233,6 +238,57 @@ impl Listener for ClaudeCodeHooksListener {
                         "Notification",
                         &message,
                         serde_json::json!({ "message": message, "title": "onion" }),
+                    )
+                    .await;
+            });
+        }
+        // CwdChanged：会话工作目录变更（`WorkingDir` / `WorktreeChange` durable
+        // 事件即 cwd 切换点）。matcher 用新目录路径匹配，payload 带前后目录。
+        if let LiveEvent::Durable(
+            SessionEvent::WorkingDir { cwd } | SessionEvent::WorktreeChange { path: cwd },
+        ) = event
+        {
+            let this = self.clone_inner();
+            let cwd = cwd.clone();
+            tokio::spawn(async move {
+                let _ = this
+                    .run_point(
+                        "CwdChanged",
+                        &cwd,
+                        serde_json::json!({
+                            "session_id": this.session.session_id(),
+                            "cwd": cwd,
+                        }),
+                    )
+                    .await;
+            });
+        }
+        // FileChanged：工作区文件变更（`WorkspaceChanged` durable 事件即文件
+        // 变更点）。matcher 用首个变更文件路径匹配，payload 带三类变更清单。
+        if let LiveEvent::Durable(SessionEvent::WorkspaceChanged { added, removed, changed }) = event
+        {
+            let this = self.clone_inner();
+            let added = added.clone();
+            let removed = removed.clone();
+            let changed = changed.clone();
+            // matcher 查询串：优先首个变更文件，其次首个新增/删除文件。
+            let query = changed
+                .first()
+                .or_else(|| added.first())
+                .or_else(|| removed.first())
+                .cloned()
+                .unwrap_or_default();
+            tokio::spawn(async move {
+                let _ = this
+                    .run_point(
+                        "FileChanged",
+                        &query,
+                        serde_json::json!({
+                            "session_id": this.session.session_id(),
+                            "added": added,
+                            "removed": removed,
+                            "changed": changed,
+                        }),
                     )
                     .await;
             });

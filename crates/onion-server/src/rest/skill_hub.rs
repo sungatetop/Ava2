@@ -130,7 +130,15 @@ pub(crate) async fn install(
     Json(request): Json<InstallSkillRequest>,
 ) -> Result<Json<InstallSkillResponse>, ApiError> {
     let session = session_param(&state, &query).await?;
-    let slug = request.slug.trim().to_string();
+    Ok(Json(install_into(&session, &request.slug).await?))
+}
+
+/// 安装实现（REST 与 RPC 面共用）：`session` 已定位，`slug` 为技能广场标识。
+pub(crate) async fn install_into(
+    session: &std::sync::Arc<crate::session::ServerSession>,
+    slug: &str,
+) -> Result<InstallSkillResponse, ApiError> {
+    let slug = slug.trim().to_string();
     if !onion::skill::is_skill_name(&slug) {
         return Err(ApiError::bad_request(
             "invalid_skill_name",
@@ -172,10 +180,10 @@ pub(crate) async fn install(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .refresh();
-    Ok(Json(InstallSkillResponse {
+    Ok(InstallSkillResponse {
         slug,
         name: parsed.name().to_string(),
         dir: target.display().to_string(),
         files,
-    }))
+    })
 }

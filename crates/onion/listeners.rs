@@ -11,7 +11,7 @@ use crate::approval::{
     ToolRisk,
 };
 use crate::listener::{
-    ClaimedInput, Listener, ListenerCtx, PreStepDecision, ToolAdmission,
+    ClaimSource, ClaimedInput, Listener, ListenerCtx, PreStepDecision, ToolAdmission,
 };
 use crate::session::{LiveEvent, SessionEvent};
 use crate::types::ToolCall;
@@ -77,6 +77,9 @@ impl Listener for EchoObserver {
                 }
                 SessionEvent::CompactionPruned { pruned, saved_tokens } => {
                     eprintln!("    \x1b[36m[durable]\x1b[0m compaction_pruned pruned={pruned} saved={saved_tokens}");
+                }
+                SessionEvent::ImageOffload { offloaded, saved_tokens } => {
+                    eprintln!("    \x1b[36m[durable]\x1b[0m image_offload offloaded={offloaded} saved={saved_tokens}");
                 }
                 SessionEvent::HookInvoked { point, handler_id, matcher } => {
                     eprintln!(
@@ -263,26 +266,123 @@ impl Listener for EnvInjector {
     }
 }
 
-/// ToolResult 为 error 时 steer 一条纠正消息（唤醒）：演示事件监听驱动的边界注入。
-pub struct RetryNudger;
+/// 每轮开轮时追加一条 `<time/>`（当前时刻）：与 [`EnvInjector`] 互补——
+/// 后者只在 SessionStarted 注入一次 os/cwd/epoch_ms，长会话里模型无法推断
+/// 「现在」；本 listener 在每轮首批消息尾部追加一条 runtime-context 消息，
+/// 经 pre_step 进入 durable 消息流（可回放、可审计），且不额外唤醒 step。
+pub struct TimeContext;
+
+impl Listener for TimeContext {
+    fn pre_step(
+        &self,
+        _ctx: ListenerCtx,
+        input: ClaimedInput,
+        next: Next<ClaimedInput, PreStepDecision>,
+    ) -> BoxFuture<PreStepDecision> {
+        if input.source != ClaimSource::TurnOpen {
+            return next(input);
+        }
+        let mut input = input;
+        input.messages.push(time_context_message(chrono::Local::now()));
+        next(input)
+    }
+}
+
+/// `<time/>` 帧：epoch_ms（便于与工具时间戳对齐）+ 本地时间（含星期与偏移）
+/// + RFC3339 iso。取本地时区：用户所在地即「现在」的语义基准。
+fn time_context_message(now: chrono::DateTime<chrono::Local>) -> crate::types::AgentMessage {
+    use chrono::SecondsFormat;
+    let epoch_ms = now.timestamp_millis();
+    let text = format!(
+        "<time epoch_ms=\"{epoch_ms}\" local=\"{}\" iso=\"{}\"/>",
+        now.format("%Y-%m-%d %H:%M:%S %A %:z"),
+        now.to_rfc3339_opts(SecondsFormat::Secs, false)
+    );
+    crate::types::AgentMessage {
+        role: crate::types::Role::User,
+        blocks: vec![crate::types::ContentBlock::Text { text }],
+        source: Some(crate::types::MessageSource::RuntimeContext),
+    }
+}
+
+
+
+/// 连续重复提醒阈值：同一工具连续失败达到这些次数时各提醒一次。
+///
+/// 阈值单调递增且只命中一次，天然去重——不会像「每次错误必提醒」那样在
+/// 长会话里洪泛提示（对齐 dsh repeat-tool-reminder 的 [3,5,8] 阶梯）。
+pub const REPEAT_REMINDER_THRESHOLDS: [u32; 3] = [3, 5, 8];
+
+/// 同一工具连续失败计数（成功或换工具即重置）。
+#[derive(Default)]
+struct NudgeState {
+    /// 上一次失败的工具名。
+    last_tool: Option<String>,
+    /// 同一工具连续失败次数。
+    streak: u32,
+}
+
+/// ToolResult 为 error 时按连续重复阈值 steer 一条纠正消息（唤醒）。
+///
+/// 只在连续失败达到 [`REPEAT_REMINDER_THRESHOLDS`] 时提醒一次：首次失败不打扰
+/// （模型通常自己会修正），持续重复才提示换策略。
+pub struct RetryNudger {
+    state: Mutex<NudgeState>,
+}
+
+impl RetryNudger {
+    pub fn new() -> Self {
+        Self { state: Mutex::new(NudgeState::default()) }
+    }
+}
+
+impl Default for RetryNudger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Listener for RetryNudger {
     fn on_event(&self, ctx: &ListenerCtx, event: &LiveEvent) {
-        if let LiveEvent::Durable(SessionEvent::ToolResult { result, .. }) = event {
-            if result.is_error {
-                let text = format!("上次工具调用 {} 失败，请修正参数后重试", result.name);
-                // 带 runtime-context source 标记：纠正提示是引擎注入，不冒充真实用户输入
-                // （UI 渲染据此过滤，模型侧仍作为 user_message 进入上下文）。
-                let message = crate::types::AgentMessage {
-                    role: crate::types::Role::User,
-                    blocks: vec![crate::types::ContentBlock::Text { text }],
-                    source: Some(crate::types::MessageSource::RuntimeContext),
-                };
-                match ctx.inbox.steer(message) {
-                    Ok(()) => eprintln!("    \x1b[34m[nudge]\x1b[0m steered retry hint (next-step, wakeup)"),
-                    Err(error) => eprintln!("    \x1b[34m[nudge]\x1b[0m steer failed: {error}"),
-                }
-            }
+        let LiveEvent::Durable(SessionEvent::ToolResult { result, .. }) = event else {
+            return;
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !result.is_error {
+            // 成功即重置连续计数（换工具也重置，见下方分支）。
+            *state = NudgeState::default();
+            return;
+        }
+        if state.last_tool.as_deref() == Some(result.name.as_str()) {
+            state.streak = state.streak.saturating_add(1);
+        } else {
+            state.last_tool = Some(result.name.clone());
+            state.streak = 1;
+        }
+        let streak = state.streak;
+        drop(state);
+        if !REPEAT_REMINDER_THRESHOLDS.contains(&streak) {
+            return;
+        }
+        let text = format!(
+            "工具 {} 已连续失败 {streak} 次，请检查参数或换一种方式，避免重复同样的调用",
+            result.name
+        );
+        // 带 runtime-context source 标记：纠正提示是引擎注入，不冒充真实用户输入
+        // （UI 渲染据此过滤，模型侧仍作为 user_message 进入上下文）。
+        let message = crate::types::AgentMessage {
+            role: crate::types::Role::User,
+            blocks: vec![crate::types::ContentBlock::Text { text }],
+            source: Some(crate::types::MessageSource::RuntimeContext),
+        };
+        match ctx.inbox.steer(message) {
+            Ok(()) => eprintln!(
+                "    \x1b[34m[nudge]\x1b[0m steered repeat hint (streak={streak}, next-step, wakeup)"
+            ),
+            Err(error) => eprintln!("    \x1b[34m[nudge]\x1b[0m steer failed: {error}"),
         }
     }
 }
@@ -553,6 +653,18 @@ impl Listener for ApprovalGate {
                     eprintln!("    \x1b[31m[approve]\x1b[0m {} → rejected by operator", call.name);
                     audit(&session, &call.name, ApprovalOutcome::Rejected, "operator");
                     ToolAdmission::Deny { call, reason: "rejected by operator".to_string() }
+                }
+                OperatorReply::Decided(ApprovalDecision::Cancelled) => {
+                    // 会话中断 / 关闭时服务端批量回填的撤回态：fail-closed。
+                    eprintln!("    \x1b[31m[approve]\x1b[0m {} → cancelled（会话已撤回请求）", call.name);
+                    audit(&session, &call.name, ApprovalOutcome::Cancelled, "cancelled");
+                    ToolAdmission::Deny { call, reason: "approval cancelled (fail-closed)".to_string() }
+                }
+                OperatorReply::Decided(ApprovalDecision::Unavailable) => {
+                    // 无可用裁决通道：fail-closed。
+                    eprintln!("    \x1b[31m[approve]\x1b[0m {} → unavailable（无裁决通道）", call.name);
+                    audit(&session, &call.name, ApprovalOutcome::Unavailable, "fail-closed");
+                    ToolAdmission::Deny { call, reason: "approval unavailable (fail-closed)".to_string() }
                 }
                 OperatorReply::Decided(ApprovalDecision::AllowedForSession) if grant.is_some() => {
                     let grant = grant.unwrap_or_default();

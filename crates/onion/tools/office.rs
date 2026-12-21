@@ -14,6 +14,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -140,6 +141,11 @@ impl ToolPort for ConvertTool {
         let shared = self.shared.clone();
         Box::pin(async move { convert(&shared, &call).await.map_err(|error| error.to_string()) })
     }
+
+    /// soffice headless 冷启动 + 转换常超 60s 统一预算。
+    fn timeout_override(&self) -> Option<Duration> {
+        Some(Duration::from_secs(180))
+    }
 }
 
 async fn convert(shared: &Shared, call: &ToolCall) -> Result<Vec<ContentBlock>, OfficeError> {
@@ -187,6 +193,11 @@ impl ToolPort for RecalculateTool {
         let shared = self.shared.clone();
         Box::pin(async move { recalculate(&shared, &call).await.map_err(|error| error.to_string()) })
     }
+
+    /// 同格式 round-trip 需完整 soffice 冷启动，超 60s 统一预算。
+    fn timeout_override(&self) -> Option<Duration> {
+        Some(Duration::from_secs(180))
+    }
 }
 
 async fn recalculate(shared: &Shared, call: &ToolCall) -> Result<Vec<ContentBlock>, OfficeError> {
@@ -226,6 +237,11 @@ impl ToolPort for RenderTool {
     fn execute(&self, call: ToolCall, _cancel: CancellationToken) -> BoxFuture<Result<Vec<ContentBlock>, String>> {
         let shared = self.shared.clone();
         Box::pin(async move { render(&shared, &call).await.map_err(|error| error.to_string()) })
+    }
+
+    /// 渲染需 soffice 冷启动 + 首页转 PNG，超 60s 统一预算。
+    fn timeout_override(&self) -> Option<Duration> {
+        Some(Duration::from_secs(180))
     }
 }
 

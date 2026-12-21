@@ -92,6 +92,9 @@ pub mod section_orders {
     pub const SCHEDULE_POLICY: i64 = 9800;
     /// 部署 persona 后缀（携带环境信息，首方指导之后）。
     pub const PERSONA_SUFFIX: i64 = 10200;
+    /// 追加系统提示词（宿主 `--append-system-prompt` 注入；位于 persona 后缀之后，
+    /// 使部署基线不被覆盖，追加内容排在最后）。
+    pub const APPEND_SYSTEM_PROMPT: i64 = 10300;
 }
 
 /// 集中分配的运行时上下文位置。
@@ -283,6 +286,17 @@ impl SystemPrompt {
             interpolate: true,
             complete: false,
         });
+        // 追加系统提示词（宿主注入，如 CLI `--append-system-prompt`）：空则不注册，
+        // 避免提示词里多出空段。
+        if let Some(text) = config.append_system_prompt.as_deref().filter(|t| !t.trim().is_empty()) {
+            let _ = prompts.section(PromptSection {
+                name: "deployment:append-system-prompt".to_string(),
+                order: section_orders::APPEND_SYSTEM_PROMPT,
+                text: SectionText::Static(text.to_string()),
+                interpolate: true,
+                complete: false,
+            });
+        }
         prompts
     }
 

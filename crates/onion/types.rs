@@ -113,6 +113,21 @@ impl AgentMessage {
         }
     }
 
+    /// 带图片附件的 user 消息：文本块在前、图片块在后（与各家多模态约定一致）。
+    /// 无图片时等价于 [`Self::user`]，空文本时只保留图片块。
+    pub fn user_with_images(text: impl Into<String>, images: Vec<ContentBlock>) -> Self {
+        let text = text.into();
+        if images.is_empty() {
+            return Self::user(text);
+        }
+        let mut blocks = Vec::with_capacity(images.len() + 1);
+        if !text.is_empty() {
+            blocks.push(ContentBlock::Text { text });
+        }
+        blocks.extend(images);
+        Self { role: Role::User, blocks, source: None }
+    }
+
     pub fn assistant(blocks: Vec<ContentBlock>) -> Self {
         Self { role: Role::Assistant, blocks, source: None }
     }

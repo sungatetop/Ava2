@@ -1,0 +1,14 @@
+{
+  "id": "hello-clock",
+  "name": "Hello Clock",
+  "version": "0.1.0",
+  "hostApi": 2,
+  "description": "简洁优雅的数字时钟：当前时间与日期，深色画布居中排版。",
+  "author": "onion",
+  "icon": { "d": ["M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20", "M12 6v6l4 2"] },
+  "inject": ["slots"],
+  "surfaces": ["surface.main", "nav.sidebar"],
+  "contributes": {
+    "apps": [{ "id": "main", "entry": "app.js" }]
+  }
+}

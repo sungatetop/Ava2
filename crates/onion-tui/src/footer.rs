@@ -19,15 +19,19 @@ pub enum Footer {
 }
 
 impl Footer {
-    /// 渲染 footer 行（idle：占用率 + 轮次统计 + model；running：elapsed +
-    /// Escape 提示）。`turn_stats` = 最近一轮报告（turn, steps），无轮历史为
-    /// None；model 名的高亮段由调用方按返回串中的字节范围叠加。
+    /// 渲染 footer 行（idle：占用率 + 轮次统计 + model + 审批预设；running：
+    /// elapsed + Escape 提示）。`turn_stats` = 最近一轮报告（turn, steps），无轮
+    /// 历史为 None；model 名的高亮段由调用方按返回串中的字节范围叠加。
+    ///
+    /// `preset` 为当前审批预设名（`Shift+Tab` / `/permission` 切换后即时反映）；
+    /// 空串时不展示（未装配审批配置的测试场景）。
     pub fn render(
         &self,
         transcript: &Transcript,
         model: &str,
         budget: u64,
         turn_stats: Option<(u32, u32)>,
+        preset: &str,
     ) -> String {
         match self {
             Footer::Idle => {
@@ -41,12 +45,25 @@ impl Footer {
                     Some((turn, steps)) => format!(" · t{turn} · {steps} steps"),
                     None => String::new(),
                 };
-                format!("context {ratio:.1}%{stats} · {model}", ratio = ratio * 100.0)
+                let preset_seg = if preset.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {preset}")
+                };
+                format!(
+                    "context {ratio:.1}%{stats} · {model}{preset_seg}",
+                    ratio = ratio * 100.0
+                )
             }
             Footer::Running { started_at } => {
                 let elapsed = started_at.elapsed().as_secs();
+                let preset_seg = if preset.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {preset}")
+                };
                 format!(
-                    "running {m:02}:{s:02} · Esc 中断",
+                    "running {m:02}:{s:02} · Esc 中断{preset_seg}",
                     m = elapsed / 60,
                     s = elapsed % 60,
                 )

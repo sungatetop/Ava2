@@ -107,37 +107,14 @@ if (Get-Command git -ErrorAction SilentlyContinue) {
 }
 
 # ---- 2. Build & stage default apps ----
-# 默认安装 chatapp / file-explorer / file-viewer / task-manager / model-manager / skills-manager：
-# 各自构建（esbuild 或静态复制），dist/ 复制进 src-tauri/resources/apps/<id>/，
-# 随安装包打包，边车首次启动时种子安装进 <ONION_HOME>/apps。
-$DefaultApps = @("chatapp", "file-explorer", "file-viewer", "task-manager", "model-manager", "skills-manager")
-if (-not $SkipBuild) {
-    Write-Step "2/8 build & stage default apps"
-    foreach ($app in $DefaultApps) {
-        $appDir = Join-Path $Root "apps\$app"
-        if (-not (Test-Path (Join-Path $appDir "build.mjs"))) {
-            Write-Fail "missing apps\$app\build.mjs (default app not found)"
-        }
-        Push-Location $appDir
-        try {
-            node build.mjs
-            if ($LASTEXITCODE -ne 0) { Write-Fail "app build failed: $app" }
-        } finally { Pop-Location }
-    }
+# 默认 App 列表与构建/暂存逻辑统一在 scripts/stage-apps.ps1（发布与 dev 共用，
+# 支持构建型 dist/ 与静态 App 源码目录两种产物形态）。发布路径强制 -Rebuild 全量重建；
+# -SkipBuild 时复用已有 dist（缺 dist 的构建型 App 仍会补建）。
+Write-Step "2/8 build & stage default apps"
+if ($SkipBuild) {
+    & (Join-Path $PSScriptRoot "stage-apps.ps1")
 } else {
-    Write-Step "2/8 skip default app build (-SkipBuild)"
-}
-$StagedApps = Join-Path $TauriRes "apps"
-New-Item -ItemType Directory -Path $StagedApps -Force | Out-Null
-foreach ($app in $DefaultApps) {
-    $dist = Join-Path $Root "apps\$app\dist"
-    if (-not (Test-Path (Join-Path $dist "manifest.json"))) {
-        Write-Fail "staged dist missing for $app (run without -SkipBuild)"
-    }
-    $target = Join-Path $StagedApps $app
-    if (Test-Path $target) { Remove-Item $target -Recurse -Force }
-    Copy-Item $dist $target -Recurse
-    Write-Host "staged apps/$app -> $target"
+    & (Join-Path $PSScriptRoot "stage-apps.ps1") -Rebuild
 }
 
 # ---- 3. Build release sidecar ----

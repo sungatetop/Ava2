@@ -21,6 +21,7 @@ pub mod filesystem;
 pub mod gesture;
 pub mod registry;
 pub mod tools;
+pub mod watcher;
 
 pub use disable::{
     manager_file_path, read_disabled_names, write_disabled_names, DisablePolicy, FileDisablePolicy,

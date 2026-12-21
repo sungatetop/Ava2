@@ -1,13 +1,14 @@
 // chatapp 对话视图：经 ctx.agent（AgentChannel）走真实 onion 会话契约。
 // 视觉与结构：列宽受限的消息流（用户气泡 / 助手无气泡 markdown）、
 // 折叠的轮次过程区、hover 显示的操作行、圆角 composer。
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import type {
   AgentChannel,
   AgentEventFrame,
   AnswerInput,
   AppContext,
+  CommandSpecInfo,
   Disposable,
   GoalAction,
   GoalBlockedReason,
@@ -106,7 +107,7 @@ const GOAL_ACTION_LABELS: Record<string, string> = {
   clear: "已清空",
 };
 
-const APPROVAL_PRESETS = ["workspace-write", "auto", "danger-full-access"] as const;
+const APPROVAL_PRESETS = ["read-only", "workspace-write", "auto", "danger-full-access"] as const;
 
 function phaseLabel(phase: string): string {
   return GOAL_PHASES[phase] ?? phase;
@@ -141,8 +142,41 @@ function planFromEvent(event: Record<string, unknown> | undefined): PlanInfo {
 
 // ---- 斜杠命令 ----
 
-/** 斜杠命令清单（分组 + 图标 + 中文标签 + 命令名 + 描述）。
- *  只列没有等价操作面的命令：新建会话、中断、切换模型、切换审批都有常驻控件，不再重复进菜单。 */
+/** 菜单展示元信息（chatapp 自己的呈现：中文标签 / 分组 / 图标 / 作用域兜底）。
+ *  命令名、别名、用法、描述、作用域一律来自服务端目录（`meta.commands`），
+ *  前端不再维护第二份命令表，避免与 `onion::command` 漂移；`scope` 仅在目录缺失时兜底。 */
+interface MenuMeta {
+  label: string;
+  /** 分组：add（添加）/ commands（指令） */
+  section: "add" | "commands";
+  icon: string;
+  /** 服务端目录缺该条目时的兜底描述（仅本地命令 export 需要） */
+  desc?: string;
+  /** 服务端目录缺该条目时的兜底作用域 */
+  scope: "host" | "ui";
+}
+
+/** 菜单顺序与呈现：只列没有等价操作面的命令
+ *  （新建会话、中断、切换模型、切换审批都有常驻控件，不再重复进菜单）。 */
+const MENU_META: ReadonlyArray<readonly [string, MenuMeta]> = [
+  ["goal", { label: "目标", section: "add", icon: ICON.target, scope: "host" }],
+  ["plan", { label: "计划", section: "add", icon: ICON.plan, scope: "host" }],
+  ["compact", { label: "压缩", section: "commands", icon: ICON.terminal, scope: "host" }],
+  ["permission", { label: "权限", section: "commands", icon: ICON.terminal, scope: "host" }],
+  ["feedback", { label: "反馈", section: "commands", icon: ICON.terminal, scope: "host" }],
+  [
+    "export",
+    {
+      label: "导出",
+      section: "commands",
+      icon: ICON.terminal,
+      desc: "把本会话导出为 Markdown 文件",
+      scope: "ui",
+    },
+  ],
+];
+
+/** 一条可显示的命令（服务端目录 + 本地呈现合成）。 */
 interface SlashCommand {
   name: string;
   /** 参数提示（无参数的命令选中即执行） */
@@ -153,41 +187,59 @@ interface SlashCommand {
   /** 分组：add（添加）/ commands（指令） */
   section: "add" | "commands";
   icon: string;
+  /** 服务端目录的原始用法（本地命令回落为 `/name`） */
+  usage: string;
+  /** 服务端目录登记的中文别名（本地命令为空） */
+  aliases: string[];
+  /** 执行归属（host = 边车执行；ui = 前端实现） */
+  scope: "host" | "ui";
 }
-
-const SLASH_COMMANDS: SlashCommand[] = [
-  { name: "goal", args: "[<目标>|clear|edit <目标>|pause|resume]", label: "目标", desc: "设置或查看长期任务目标", section: "add", icon: ICON.target },
-  { name: "plan", args: "[off|消息]", label: "计划", desc: "进入或退出计划模式", section: "add", icon: ICON.plan },
-  { name: "compact", label: "压缩", desc: "压缩以上对话内容", section: "commands", icon: ICON.terminal },
-  { name: "permission", args: "[<预设>]", label: "权限", desc: "查看或切换审批预设", section: "commands", icon: ICON.terminal },
-  { name: "feedback", args: "<文本>", label: "反馈", desc: "记录一条会话反馈", section: "commands", icon: ICON.terminal },
-  { name: "export", label: "导出", desc: "把本会话导出为 Markdown 文件", section: "commands", icon: ICON.terminal },
-];
 
 const SECTION_LABELS: Record<SlashCommand["section"], string> = {
   add: "添加",
   commands: "指令",
 };
 
-/** 中文别名 → 规范命令名。
- *  宿主命令由服务端解析别名，这里只为本地命令与面板回显做同一套映射。 */
-const COMMAND_ALIASES: Record<string, string> = {
-  目标: "goal",
-  计划: "plan",
-  反馈: "feedback",
-  压缩: "compact",
-  权限: "permission",
-  导出: "export",
-};
+/** 本地命令的中文别名（服务端目录里没有这些命令，故在此登记）。 */
+const LOCAL_ALIASES: Record<string, string> = { 导出: "export" };
 
-const HELP_TEXT = [
-  "/compact — 压缩上下文（别名 /压缩）",
-  "/goal <目标> — 创建/编辑目标；/goal pause|resume|complete|block|clear 操作（别名 /目标）",
-  "/plan [off|消息] — 进入 plan 模式（可带引导消息）；/plan off 退出（别名 /计划）",
-  "/permission [<预设>] — 查看或切换审批预设（workspace-write / auto / danger-full-access）（别名 /权限）",
-  "/feedback <文本> — 记录一条会话反馈（别名 /反馈）",
-  "/export — 把本会话导出为 Markdown 文件（别名 /导出）",
-].join("\n");
+/** 服务端命令目录 + 本地呈现 → 菜单项；`usage` 去掉命令名即参数提示。 */
+function buildCommands(catalog: CommandSpecInfo[]): SlashCommand[] {
+  return MENU_META.map(([name, meta]) => {
+    const spec = catalog.find((item) => item.name === name);
+    const args = (spec?.usage ?? "").replace(`/${name}`, "").trim();
+    return {
+      name,
+      args: args || undefined,
+      label: meta.label,
+      desc: spec?.summary ?? meta.desc ?? "",
+      section: meta.section,
+      icon: meta.icon,
+      usage: spec?.usage ?? `/${name}`,
+      aliases: spec?.aliases ?? [],
+      scope: spec?.scope ?? meta.scope,
+    };
+  });
+}
+
+/** 中文别名 → 规范命令名（服务端下发别名 + 本地命令别名）。 */
+function aliasMap(commands: SlashCommand[]): Record<string, string> {
+  const map: Record<string, string> = { ...LOCAL_ALIASES };
+  for (const command of commands) {
+    for (const alias of command.aliases) map[alias] = command.name;
+  }
+  return map;
+}
+
+/** `/help` 文本：与服务端目录同源逐条渲染（用法 + 描述 + 别名）。 */
+function helpText(commands: SlashCommand[]): string {
+  return commands
+    .map((command) => {
+      const aliases = command.aliases.map((alias) => `/${alias}`).join(" ");
+      return `${command.usage} — ${command.desc}${aliases ? `（别名 ${aliases}）` : ""}`;
+    })
+    .join("\n");
+}
 
 /** 会话目标横幅：composer 上方独立卡片，complete 不渲染。
  *  phase 文案带「目标」后缀；动作顺序 edit / clear / pause|resume；
@@ -394,9 +446,15 @@ function normalizeQuestions(raw: unknown): unknown[] {
   });
 }
 
+/** 事件帧字段归一：onion 通知用 snake_case（`request_id`），历史帧可能为 camelCase */
+function frameString(frame: AgentEventFrame, snake: string, camel: string): string | undefined {
+  const raw = frame[snake] ?? frame[camel];
+  return typeof raw === "string" ? raw : undefined;
+}
+
 /** SessionNotice 待回填帧 → PendingCard */
 function pendingFromFrame(frame: AgentEventFrame): PendingCard | null {
-  const requestId = typeof frame.requestId === "string" ? frame.requestId : "";
+  const requestId = frameString(frame, "request_id", "requestId") ?? "";
   if (!requestId) return null;
   switch (frame.type) {
     case "approval_requested":
@@ -413,7 +471,7 @@ function pendingFromFrame(frame: AgentEventFrame): PendingCard | null {
       return {
         requestId,
         kind: "question",
-        callId: frame.callId as string | undefined,
+        callId: frameString(frame, "call_id", "callId"),
         questions: normalizeQuestions(frame.questions),
       };
     default:
@@ -488,6 +546,11 @@ export function ChatView({ agent, storage, pickNative }: ChatViewProps) {
   /** 斜杠菜单选中项（↑↓ 移动）与 Escape 暂时关闭 */
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
+  /** 服务端下发的命令目录（`meta.commands`；缺省时菜单只剩本地呈现条目） */
+  const [commandCatalog, setCommandCatalog] = useState<CommandSpecInfo[]>([]);
+  /** 菜单项（服务端目录 + 本地呈现）与别名映射、帮助文本：全部由目录派生 */
+  const slashCommands = useMemo(() => buildCommands(commandCatalog), [commandCatalog]);
+  const commandAliases = useMemo(() => aliasMap(slashCommands), [slashCommands]);
   const busyRef = useRef(false);
   const sessionRef = useRef<string | null>(null);
   const subRef = useRef<Disposable | null>(null);
@@ -496,8 +559,10 @@ export function ChatView({ agent, storage, pickNative }: ChatViewProps) {
   const fileRef = useRef<HTMLInputElement | null>(null);
   /** 斜杠菜单滚动视口（listbox 位于滚动视口，键盘移动时 scrollIntoView） */
   const slashListRef = useRef<HTMLDivElement | null>(null);
+  /** IME 组合态（compositionstart→end 期间 Enter 是选字确认，不得当发送） */
+  const composingRef = useRef(false);
 
-  /** 追加图片附件（选择器 / 粘贴 / 拖放共用）；失败项以 error 汇总提示 */
+  /** 追加图片附件（选择器 / 粘贴共用）；失败项以 error 汇总提示 */
   const addFiles = async (files: FileList | File[]) => {
     const next: MessageAttachment[] = [];
     const errs: string[] = [];
@@ -632,7 +697,10 @@ export function ChatView({ agent, storage, pickNative }: ChatViewProps) {
         setInfo(loaded);
         setLastTurn(loaded.lastTurn ?? null);
       })
-      .catch(() => undefined);
+      // 元信息探测失败 = 边车不可达：给出可见错误（恢复后的自动重挂见看门狗）
+      .catch(() => {
+        if (sessionRef.current === id) setError("无法连接后台服务，请确认边车进程已启动");
+      });
     // goal / plan / 待办存量（重连 / 后进场景；live 期间由 durable 事件驱动）
     agent
       .getGoal(id)
@@ -654,6 +722,31 @@ export function ChatView({ agent, storage, pickNative }: ChatViewProps) {
       .catch(() => undefined);
   };
 
+  // 断线韧性看门狗（app 侧最小方案）：WS 断连在传输层无通知（rpc-client onclose
+  // 仅清理连接表），busy 将永挂——busy 期间每 10s 探测一次会话元信息；连续两次
+  // 失败给出可见错误，探测恢复后置空 sessionRef 强制 attach 重挂（新订阅 +
+  // 快照重放补齐断连期间的历史，续派恢复）。
+  useEffect(() => {
+    if (!busy || !sessionId) return;
+    let failures = 0;
+    const timer = window.setInterval(() => {
+      agent
+        .getSession(sessionId)
+        .then(() => {
+          if (failures > 0) {
+            failures = 0;
+            sessionRef.current = ""; // 绕过 attach 的同会话早退，强制重挂
+            attach(sessionId);
+          }
+        })
+        .catch(() => {
+          failures += 1;
+          if (failures === 2) setError("与后台的连接已中断，恢复后将自动重新加载会话");
+        });
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [busy, sessionId, agent]);
+
   /** 会话列表刷新（侧边栏分组的唯一数据源） */
   const refreshSessions = async () => {
     try {
@@ -663,10 +756,12 @@ export function ChatView({ agent, storage, pickNative }: ChatViewProps) {
     }
   };
 
-  // 默认工作区：用户主目录（`/v1/fs/dirs` 无参即回落到主目录）。
-  // 不继承边车的进程工作目录——那是安装/源码目录，对终端用户不是「我的工作区」。
+  // 默认工作区：优先最近使用的工作区（recents[0]，与侧边栏共享）；无历史才回落
+  // 用户主目录（`/v1/fs/dirs` 无参即回落主目录）。主目录不该当默认工作区——
+  // workspace-write 档会对其整树做沙箱写授权，OS 层已被明确拒绝。
   const homeDirRef = useRef<string | null>(null);
   const defaultWorkspace = async (): Promise<string | undefined> => {
+    if (workspaces[0]) return workspaces[0];
     if (homeDirRef.current) return homeDirRef.current;
     try {
       const listing = await agent.listDirs();
@@ -716,7 +811,7 @@ export function ChatView({ agent, storage, pickNative }: ChatViewProps) {
     };
   }, [agent]);
 
-  // 挂载：模型目录 + 近用工作区（storage 持久化）
+  // 挂载：模型目录 + 命令目录 + 近用工作区（storage 持久化）
   useEffect(() => {
     let alive = true;
     agent
@@ -726,6 +821,13 @@ export function ChatView({ agent, storage, pickNative }: ChatViewProps) {
         setCatalog(data.providers);
         // 草稿态没有会话详情：chip 先显示默认模型，创建会话时再按实际模型校正
         setDraftModel((prev) => prev || data.defaultModel);
+      })
+      .catch(() => undefined);
+    // 命令目录（名称/别名/用法/描述/作用域）由服务端单一权威表下发
+    agent
+      .meta()
+      .then((data) => {
+        if (alive) setCommandCatalog(data.commands);
       })
       .catch(() => undefined);
     storage
@@ -850,27 +952,22 @@ export function ChatView({ agent, storage, pickNative }: ChatViewProps) {
   const fail = (text: string): CommandOutcome => ({ kind: "error", text });
 
   /** 斜杠命令分发。
-   *  - goal / plan / compact 由宿主执行（POST /commands），命令行与结果落 durable
-   *    `command_run` / `command_done`，刷新后仍在时间线；
-   *  - help / new / stop / model / approval 是 chatapp 本地能力，就地合成同形态条目。 */
+   *  - 宿主命令（服务端目录 `scope=host`：goal / plan / compact / permission / feedback）
+   *    由边车执行（POST /commands），命令行与结果落 durable `command_run` / `command_done`，
+   *    刷新后仍在时间线；
+   *  - help / new / stop / model / approval / export 是 chatapp 本地能力，就地合成同形态条目。 */
   const runSlash = async (raw: string) => {
     const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(raw.trim());
     if (!m) return;
     const typed = m[1].toLowerCase();
-    // 中文别名归一：`/压缩` 等同 `/compact`。
-    const name = COMMAND_ALIASES[typed] ?? typed;
+    // 中文别名归一：`/压缩` 等同 `/compact`（别名表同样来自服务端目录）。
+    const name = commandAliases[typed] ?? typed;
     const arg = (m[2] ?? "").trim();
     const id = sessionRef.current;
     setInput("");
 
-    // 宿主命令：事件流负责渲染，这里只发请求
-    if (
-      name === "goal" ||
-      name === "plan" ||
-      name === "compact" ||
-      name === "feedback" ||
-      name === "permission"
-    ) {
+    // 宿主命令（目录 scope=host）：事件流负责渲染，这里只发请求
+    if (slashCommands.find((c) => c.name === name)?.scope === "host") {
       if (!id) {
         setItems((prev) => [
           ...prev,
@@ -899,7 +996,7 @@ export function ChatView({ agent, storage, pickNative }: ChatViewProps) {
     try {
       switch (name) {
         case "help":
-          settle(ok(HELP_TEXT));
+          settle(ok(helpText(slashCommands)));
           return;
         case "new":
           await newSession(arg || undefined);
@@ -1075,7 +1172,7 @@ export function ChatView({ agent, storage, pickNative }: ChatViewProps) {
   const slashMenuOpen = slashMatch !== null && !busy;
   const slashQuery = (slashMatch?.[1] ?? "").toLowerCase();
   const slashFiltered = slashMenuOpen
-    ? SLASH_COMMANDS.filter((c) => ("/" + c.name).startsWith("/" + slashQuery))
+    ? slashCommands.filter((c) => ("/" + c.name).startsWith("/" + slashQuery))
     : [];
   const slashActive = Math.min(slashIndex, Math.max(slashFiltered.length - 1, 0));
   /** 菜单滚动视口是否还有下方未显示内容（溢出时底部渐变提示，滚到底消失） */
@@ -1092,6 +1189,8 @@ export function ChatView({ agent, storage, pickNative }: ChatViewProps) {
   }, [slashMenuOpen, slashDismissed, slashActive, slashFiltered.length]);
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    // IME 组合态：Enter 用于选字确认，不触发菜单选中与发送
+    if (e.nativeEvent.isComposing || composingRef.current) return;
     // 斜杠菜单键盘导航：↑↓ 移动、Tab/Enter 选中（带参命令填充占位，无参命令直接执行）、Esc 暂时收起
     if (slashMenuOpen && !slashDismissed && slashFiltered.length > 0) {
       if (e.key === "ArrowDown") {
@@ -1216,7 +1315,7 @@ export function ChatView({ agent, storage, pickNative }: ChatViewProps) {
         )}
       </div>
 
-      {error && <div className="cc-error">{error}</div>}
+      {error && <div className="cc-error" role="alert">{error}</div>}
 
       {/* 轨迹视图面向「读过程」：隐藏续派输入区（对齐 ava_square §9.1），对话视图保留 */}
       {view === "chat" && (
@@ -1313,6 +1412,8 @@ export function ChatView({ agent, storage, pickNative }: ChatViewProps) {
               setSlashDismissed(false);
             }}
             onKeyDown={onKeyDown}
+            onCompositionStart={() => (composingRef.current = true)}
+            onCompositionEnd={() => (composingRef.current = false)}
             onPaste={(e) => {
               // 粘贴截图 / 复制的图片文件
               const files = Array.from(e.clipboardData?.files ?? []);

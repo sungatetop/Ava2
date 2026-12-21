@@ -138,6 +138,39 @@ async fn read_image_returns_data_url_block() {
 }
 
 #[tokio::test]
+async fn read_images_keeps_order_and_empty_input_is_free() {
+    let (sandbox, _root) = sandbox("images_batch");
+    // 1x1 红色 PNG 的最小合法字节序（仅验证编码路径，不校验像素）。
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    std::fs::write(sandbox.root().join("a.png"), png)
+        .unwrap_or_else(|error| panic!("seed a failed: {error}"));
+    std::fs::write(sandbox.root().join("b.png"), png)
+        .unwrap_or_else(|error| panic!("seed b failed: {error}"));
+
+    // 空输入：零开销快路径。
+    assert_eq!(sandbox.read_images(&[]).await, Ok(Vec::new()));
+
+    let blocks = sandbox
+        .read_images(&["b.png".to_string(), "a.png".to_string()])
+        .await;
+    let Ok(blocks) = blocks else {
+        panic!("batch read failed: {blocks:?}");
+    };
+    assert_eq!(blocks.len(), 2, "顺序保持，逐张一个块");
+    // 任一路径非法即整体失败（fail-loud，不静默丢附件）。
+    let bad = sandbox
+        .read_images(&["a.png".to_string(), "note.txt".to_string()])
+        .await;
+    assert!(bad.is_err(), "非图片路径必须报错");
+}
+
+#[tokio::test]
 async fn list_returns_sorted_entries() {
     let (sandbox, root) = sandbox("list");
     std::fs::write(root.join("b.txt"), b"2").unwrap_or_else(|error| panic!("seed b failed: {error}"));

@@ -86,11 +86,14 @@ pub fn build_summarization_input(
 /// 发起摘要事务的 shadowed region 估算下限（2 的幂，对齐单图估算口径）。
 ///
 /// 框架摘要（`<compaction>` 标签包裹）自身就有数百 token——被替换区域低于
-/// 该下限时，事务注定以 no-shrink 失败收场（2026-11-08 实证：E1.5 卸载图片
-/// 后 shadowed 仅 80 tok 仍发起摘要 → framed summary (513 tok) does not
-/// shrink the shadowed region (80 tok)，白费一次 LLM 调用后降级继续）。
+/// 该下限时，事务注定以 no-shrink 失败收场。两起实证回归：
+/// - 2026-11-08：E1.5 卸载图片后 shadowed 仅 80 tok → framed summary
+///   (513 tok) does not shrink the shadowed region (80 tok)；
+/// - 2026-12-20：creator 冒烟中 tools schema 抬高压力估算、messages 却几乎
+///   全在 retain 区，可压区仅 2_473 tok，摘要帧实测 2_476 tok 不收缩。
+/// 下限据此从 2_048 提到 4_096（摘要帧实测上界 ~2.5k tok 的 1.5 倍余量）；
 /// 事务发起前校验，低于下限直接跳过（bracket 未开，无 CompactionStart/End）。
-pub const MIN_SHADOWED_TOKENS: u64 = 2_048;
+pub const MIN_SHADOWED_TOKENS: u64 = 4_096;
 
 /// 收缩校验（commit 前检查）：框架摘要 token 估算必须严格小于被替换区域 token 估算。
 pub fn assert_summary_shrinks(

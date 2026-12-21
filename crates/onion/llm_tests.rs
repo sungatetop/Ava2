@@ -105,3 +105,137 @@ fn settle_empty_accum_yields_empty_response_failure() {
     let failure = turn.failure.expect("空响应必须携带结构化失败");
     assert_eq!(failure.code, LlmFailureCode::EmptyResponse);
 }
+
+#[test]
+fn usage_reads_openai_prompt_tokens_details() {
+    let value = json!({
+        "prompt_tokens": 120,
+        "completion_tokens": 30,
+        "prompt_tokens_details": { "cached_tokens": 96, "cache_write_tokens": 0 }
+    });
+    assert_eq!(
+        usage_from_json(Some(&value)),
+        Usage {
+            input_tokens: 120,
+            output_tokens: 30,
+            cache_read_tokens: 96,
+            cache_write_tokens: 0,
+        }
+    );
+}
+
+#[test]
+fn usage_reads_deepseek_cache_hit_tokens() {
+    let value = json!({
+        "prompt_tokens": 200,
+        "completion_tokens": 12,
+        "prompt_cache_hit_tokens": 128,
+        "prompt_cache_miss_tokens": 72
+    });
+    let usage = usage_from_json(Some(&value));
+    assert_eq!(usage.cache_read_tokens, 128, "DeepSeek 命中量须计入 cache_read");
+    assert_eq!(usage.cache_write_tokens, 0, "miss 量不是缓存写，不得计入");
+}
+
+#[test]
+fn usage_reads_anthropic_compat_cache_fields() {
+    let value = json!({
+        "prompt_tokens": 300,
+        "completion_tokens": 40,
+        "cache_read_input_tokens": 256,
+        "cache_creation_input_tokens": 44
+    });
+    assert_eq!(
+        usage_from_json(Some(&value)),
+        Usage {
+            input_tokens: 300,
+            output_tokens: 40,
+            cache_read_tokens: 256,
+            cache_write_tokens: 44,
+        }
+    );
+}
+
+#[test]
+fn usage_without_usage_block_is_zero() {
+    assert_eq!(usage_from_json(None), Usage::default());
+    assert_eq!(usage_from_json(Some(&json!({ "prompt_tokens": 5 }))).cache_write_tokens, 0);
+}
+
+fn draft(system: Option<&str>, messages: Vec<AgentMessage>) -> RequestDraft {
+    RequestDraft {
+        model: "test-model".to_string(),
+        system: system.map(str::to_string),
+        messages,
+        tools: Vec::new(),
+        max_tokens: 128,
+        temperature: None,
+        response_format: None,
+        starts_request_series: false,
+    }
+}
+
+fn user(text: &str) -> AgentMessage {
+    AgentMessage { role: Role::User, blocks: vec![ContentBlock::Text { text: text.into() }], source: None }
+}
+
+#[test]
+fn prefix_digest_ignores_newest_message() {
+    let first = draft(Some("sys"), vec![user("一"), user("二")]);
+    let second = draft(Some("sys"), vec![user("一"), user("三")]);
+    assert_eq!(
+        prefix_digest(&first, "test-model"),
+        prefix_digest(&second, "test-model"),
+        "最新一条消息属本轮新输入，不得进入前缀 digest"
+    );
+}
+
+#[test]
+fn prefix_digest_changes_with_stable_prefix() {
+    let base = draft(Some("sys"), vec![user("一"), user("二")]);
+    let other_system = draft(Some("sys2"), vec![user("一"), user("二")]);
+    let other_model = prefix_digest(&base, "another-model");
+    assert_ne!(prefix_digest(&base, "test-model"), other_model, "模型变化须换 key");
+    assert_ne!(
+        prefix_digest(&base, "test-model"),
+        prefix_digest(&other_system, "test-model"),
+        "system 变化须换 key"
+    );
+    let longer = draft(Some("sys"), vec![user("一"), user("二"), user("三")]);
+    assert_ne!(
+        prefix_digest(&base, "test-model"),
+        prefix_digest(&longer, "test-model"),
+        "前缀新增历史消息须换 key"
+    );
+}
+
+#[test]
+fn prefix_digest_absent_without_any_context() {
+    assert_eq!(prefix_digest(&draft(None, Vec::new()), "test-model"), None);
+}
+
+#[test]
+fn build_payload_emits_prompt_cache_key_only_when_given() {
+    let request = draft(Some("sys"), vec![user("一")]);
+    let with_key = build_payload(&request, "test-model", None, Some("abcdef0123456789"));
+    assert_eq!(with_key["prompt_cache_key"], json!("abcdef0123456789"));
+    let without_key = build_payload(&request, "test-model", None, None);
+    assert!(without_key.get("prompt_cache_key").is_none(), "未启用时不得下发该字段");
+}
+
+#[test]
+fn build_payload_passes_through_response_format() {
+    let mut request = draft(Some("sys"), vec![user("一")]);
+    // 缺省：不约束输出，payload 不含 response_format。
+    let plain = build_payload(&request, "test-model", None, None);
+    assert!(plain.get("response_format").is_none(), "未约束时不得下发该字段");
+
+    // 宿主注入的 response_format 原样透传（内核不解析 schema 语义）。
+    let format = json!({
+        "type": "json_schema",
+        "json_schema": { "name": "output", "strict": true, "schema": { "type": "object" } },
+    });
+    request.response_format = Some(format.clone());
+    let payload = build_payload(&request, "test-model", None, None);
+    assert_eq!(payload["response_format"], format);
+}

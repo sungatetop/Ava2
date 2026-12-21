@@ -16,6 +16,41 @@ export function firstLine(text: string, max: number): string {
   return truncate(line.replace(/\s+/g, " "), max);
 }
 
+/** 工具输入摘要：`inputText` 是工具入参 JSON（durable 回放为缩进 JSON，
+ *  live 为原始流），直接取首行只会得到 `{`。按语义键优先级取最有信息量的
+ *  一个字段；无法解析或全无命中时回退首行。 */
+const INPUT_SUMMARY_KEYS = [
+  "description",
+  "command",
+  "file_path",
+  "path",
+  "pattern",
+  "query",
+  "prompt",
+  "url",
+  "job_id",
+  "content",
+] as const;
+
+export function toolInputSummary(inputText: string | undefined, max: number): string {
+  const text = (inputText ?? "").trim();
+  if (!text) return "";
+  if (text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      if (typeof parsed === "object" && parsed !== null) {
+        for (const key of INPUT_SUMMARY_KEYS) {
+          const value = parsed[key];
+          if (typeof value === "string" && value.trim() !== "") return firstLine(value, max);
+        }
+      }
+    } catch {
+      // 流式未闭合的 JSON：回退首行
+    }
+  }
+  return firstLine(text, max);
+}
+
 /** 紧凑 token 数（517 / 12.2K / 517K / 1.2M） */
 export function formatTokens(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "0";

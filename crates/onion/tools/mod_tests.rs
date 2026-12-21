@@ -771,6 +771,51 @@ async fn job_kill_first_wins_and_idempotent() {
 }
 
 #[tokio::test]
+async fn job_output_wait_marks_settlement_awaited() {
+    let (registry, tools) = jobs_fixture("sess-1");
+    seed_job(&registry, "job-1", "sess-1", "echo hi");
+    // 并发：waiter 在场期间落地终态，事件必须带 awaited（抑制重复通知）。
+    let settling = registry.clone();
+    let settle = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        settling.settle_with_event("job-1", JobOutcome::Exited { code: 0 })
+    });
+    let call = ToolCall {
+        id: "j3".to_string(),
+        name: "job_output".to_string(),
+        input: json!({ "job_id": "job-1", "wait": true, "timeout_ms": 5000 }),
+    };
+    let result = tools.execute(&call, &CancellationToken::new(), TIMEOUT).await;
+    assert!(!result.is_error, "unexpected: {}", result_text(&result));
+    assert!(result_text(&result).contains("exited (0)"), "unexpected: {}", result_text(&result));
+    let event = settle
+        .await
+        .unwrap_or_else(|error| panic!("settle task failed: {error}"))
+        .unwrap_or_else(|| panic!("waiter 在场时 settle 必须产出事件"));
+    assert!(event.awaited, "job_output(wait=true) 收集的终态必须标 awaited");
+}
+
+#[tokio::test]
+async fn job_kill_settles_without_event() {
+    let (registry, tools) = jobs_fixture("sess-1");
+    seed_job(&registry, "job-1", "sess-1", "sleep 30");
+    let call = ToolCall {
+        id: "k1".to_string(),
+        name: "job_kill".to_string(),
+        input: json!({ "job_id": "job-1" }),
+    };
+    let result = tools.execute(&call, &CancellationToken::new(), TIMEOUT).await;
+    assert!(!result.is_error, "unexpected: {}", result_text(&result));
+    // 模型主动终止：kill 已 first-wins 落地 Killed，执行器的 settle 不再产出
+    // 事件 → 不会重复发完成通知（对齐 Ava killed_by_model 的抑制效果）。
+    assert!(registry.get("job-1").is_some(), "job must survive until settle");
+    assert!(
+        registry.settle_with_event("job-1", JobOutcome::Killed).is_none(),
+        "kill 已落地终态，settle 不得再产出事件"
+    );
+}
+
+#[tokio::test]
 async fn jobs_tools_expose_risk_and_mode() {
     let (list, output, kill) = jobs_tools(Arc::new(JobRegistry::new()), owner_cell());
     assert_eq!(list.risk(), ToolRisk::ReadOnly);

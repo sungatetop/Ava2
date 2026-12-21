@@ -106,8 +106,9 @@ impl Sidecar {
         cmd.env("ONION_SERVER_PORT", self.port.to_string());
         // 宿主前端与边车跨源：不放行则浏览器侧 fetch / WS 全部被 CORS 拦截。
         cmd.env("ONION_SERVER_CORS_ORIGINS", CORS_ORIGINS);
-        // 安装包内置默认 App（chatapp / file-explorer / file-viewer）：边车首次启动时
-        // 种子安装进 <ONION_HOME>/apps。目录缺失（未构建/未打包）时边车静默跳过。
+        // 安装包内置默认 App（列表见 scripts/stage-apps.ps1）：边车启动时种子安装/
+        // 补装进 <ONION_HOME>/apps（首次全量 + 补装登记表缺失项，见 ADR-003）。
+        // 目录缺失（未构建/未打包）时边车静默跳过。
         if let Some(dir) = bundled_apps_dir(app) {
             cmd.env("ONION_BUNDLED_APPS_DIR", dir);
         }

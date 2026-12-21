@@ -16,8 +16,8 @@ fn target_for_derives_provider_route() {
     let cat = ProviderCatalog::builtin("Qwen3.8-27B");
     let t = cat.target_for("Qwen3.8-27B").unwrap();
     assert_eq!(t.model, "Qwen3.8-27B");
-    assert_eq!(t.base_url, crate::config::default_base_url());
-    assert_eq!(t.api_key, crate::config::default_api_key());
+    assert_eq!(t.base_url, "http://172.17.114.48/v1");
+    assert_eq!(t.api_key, "sk-iBahjjrJbfGiJW7OczC0kkX-Hytq6WirIt-leAJH9bY");
     assert_eq!(t.effort, None);
 }
 

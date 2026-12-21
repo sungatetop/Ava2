@@ -139,9 +139,49 @@ fn for_preset_wires_reviewer_only_for_auto() {
     assert_eq!(dfa.preset.name, "danger-full-access");
     assert!(dfa.reviewer.is_none());
 
+    let ro = ApprovalConfig::for_preset("read-only");
+    assert_eq!(ro.preset.name, "read-only");
+    assert_eq!(ro.preset.sandbox, SandboxLevel::ReadOnly);
+    assert!(ro.reviewer.is_none());
+
     let unknown = ApprovalConfig::for_preset("bogus");
     assert_eq!(unknown.preset.name, "workspace-write"); // 回退默认
     assert!(unknown.reviewer.is_none());
+}
+
+/// `PRESET_NAMES` 与 `for_preset` 必须一致：表里每个名字都能解析（入口侧靠
+/// `is_known` 做白名单校验，漏项会导致合法值被拒）。`custom` 是组合档，
+/// 基线组合借用 `workspace-write` 的名称，故不参与「解析为同名」断言。
+#[test]
+fn preset_names_all_resolve_to_themselves() {
+    for name in ApprovalConfig::PRESET_NAMES {
+        assert!(ApprovalConfig::is_known(name));
+        if name != "custom" {
+            assert_eq!(ApprovalConfig::for_preset(name).preset.name, name, "preset: {name}");
+        }
+    }
+    assert!(!ApprovalConfig::is_known("read_only"));
+}
+
+/// 审批策略独立轴：`ask` / `never` 两个字面值可解析，未知值不做回退；
+/// `with_policy` 只覆盖策略，不动沙箱级别与工具限制。
+#[test]
+fn approval_policy_axis_parses_and_overrides() {
+    use crate::approval::{ApprovalConfig, ApprovalPolicy, SandboxLevel};
+
+    assert_eq!(ApprovalPolicy::parse("ask"), Some(ApprovalPolicy::Ask));
+    assert_eq!(ApprovalPolicy::parse("never"), Some(ApprovalPolicy::Never));
+    assert_eq!(ApprovalPolicy::parse("always"), None);
+    assert_eq!(ApprovalPolicy::Never.as_str(), "never");
+
+    // 两轴正交：只读沙箱 + 从不裁决。
+    let combined = ApprovalConfig::for_preset("read-only").with_policy(Some(ApprovalPolicy::Never));
+    assert_eq!(combined.preset.sandbox, SandboxLevel::ReadOnly);
+    assert_eq!(combined.preset.approval, ApprovalPolicy::Never);
+
+    // None = 沿用预设自带策略。
+    let preset_only = ApprovalConfig::for_preset("workspace-write").with_policy(None);
+    assert_eq!(preset_only.preset, ApprovalConfig::for_preset("workspace-write").preset);
 }
 
 // ========== 阶段 1：会话级授权键（allowed-for-session） ==========
@@ -407,14 +447,22 @@ fn approval_outcome_parse_normalizes_unknown() {
     }
 }
 
-/// 回执收敛：一次性 / 本会话授权同为 `allowed-once`，拒绝为 `rejected`。
+/// 回执收敛：一次性 / 本会话授权同为 `allowed-once`；拒绝、撤回、无通道
+/// 分别收敛到 `rejected` / `cancelled` / `unavailable`，且三者均 fail-closed。
 #[test]
 fn approval_decision_maps_to_outcome() {
     assert_eq!(ApprovalDecision::AllowedOnce.outcome(), ApprovalOutcome::AllowedOnce);
     assert_eq!(ApprovalDecision::AllowedForSession.outcome(), ApprovalOutcome::AllowedOnce);
     assert_eq!(ApprovalDecision::Rejected.outcome(), ApprovalOutcome::Rejected);
+    assert_eq!(ApprovalDecision::Cancelled.outcome(), ApprovalOutcome::Cancelled);
+    assert_eq!(ApprovalDecision::Unavailable.outcome(), ApprovalOutcome::Unavailable);
     assert!(ApprovalOutcome::AllowedOnce.is_allowed());
-    assert!(!ApprovalOutcome::Cancelled.is_allowed());
+    assert!(ApprovalDecision::AllowedForSession.is_allowed());
+    for closed in [ApprovalDecision::Rejected, ApprovalDecision::Cancelled, ApprovalDecision::Unavailable]
+    {
+        assert!(!closed.is_allowed(), "{closed:?} 必须 fail-closed");
+        assert!(!closed.outcome().is_allowed(), "{closed:?} 结局必须 fail-closed");
+    }
 }
 
 // ========== #27：委派审批预设种子（`source` 取 `delegation`） ==========

@@ -17,6 +17,16 @@ function asString(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+/** durable `tool_call.call.input` → 展示文本（onion 侧为 `serde_json::Value`：
+ *  对象即工具入参，字符串为已序列化的原文流）。live 路径靠 `ToolCallInput`
+ *  增量拼接得到同样形态，回放/快照路径必须同口径，否则刷新后工具行摘要与
+ *  展开详情全为空。null/缺省归一为空串。 */
+function inputTextOf(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return "";
+  return JSON.stringify(value, null, 2);
+}
+
 function textBlocks(message: unknown): string {
   const m = asRecord(message);
   const blocks = Array.isArray(m?.blocks) ? (m.blocks as unknown[]) : [];
@@ -61,7 +71,23 @@ function contentText(content: unknown): string {
 /** user_message 的 source 非空 = 宿主注入（baseline/env/...），不渲染为对话 */
 function isInjected(message: unknown): boolean {
   const m = asRecord(message);
-  return m?.source != null;
+  if (m?.source != null) return true;
+  // 无 source 标记但含 `<system-reminder>` 标记的注入（后台任务完成通知等）：
+  // 与 onion 侧标题提取同口径（crates/onion/session.rs 的 is_injection），
+  // 否则原始 XML 会以用户气泡渲染。用 includes 而非 startsWith——注入文本
+  // 可能带前导空白或多块拼接，前缀判定会漏判。
+  const blocks = Array.isArray(m?.blocks) ? (m.blocks as unknown[]) : [];
+  return blocks.some((b) => asString(asRecord(b)?.text).includes("<system-reminder>"));
+}
+
+/** 后台任务完成通知（`<system-reminder><task-notification>…`）→ 通知行文本。
+ *  非任务通知的注入（runtime-context / 技能目录等）返回 null（不渲染）。 */
+function taskNotificationText(message: unknown): string | null {
+  const raw = textBlocks(message);
+  const match = /<task-notification>([\s\S]*?)<\/task-notification>/.exec(raw);
+  if (!match) return null;
+  const body = match[1].trim();
+  return body === "" ? null : body;
 }
 
 function asNumber(value: unknown): number {
@@ -206,15 +232,69 @@ export function todosFromEvent(raw: unknown): { content: string; status: "pendin
 
 /** durable SessionEvent（todo_write 之外的变体聚合为轮次块/用户气泡） */
 
+/** 服务端 durable 帧中 chatapp **有意不渲染**的已知类型（对照 crates/onion/session.rs
+ *  的 SessionEvent 全变体；chatapp 只投影对话/命令/压缩三类可见面）：
+ *  - 上层已单独消费（ChatView.handleFrame）：session_title / todo_write /
+ *    goal_change / plan_mode / plan_wanted——reducer 不再产出条目但也不得告警；
+ *  - 会话元事件（回放可见但无 UI 位）：session_started / model_selection /
+ *    system_message（注入文本）/ step_start / step_end / session_end；
+ *  - log-only 簿记与审计：compaction_pruned / image_offload / hook_invoked /
+ *    hook_result / workspace_instructions / workspace_changed / plan_run_done /
+ *    approval_audited（working_directory 等沙箱直通审计）/ presented /
+ *    working_dir / worktree_change / team_member_change / team_task_change /
+ *    fork_seed / approval_preset / feedback_record /
+ *    subagent_model_selection_policy / subagent_descriptor。
+ *  命中本集合静默跳过；**集合之外**才走 default 告警——告警语义是
+ *  「协议演化后 chatapp 漏消费的新帧」，而非服务端全部运维帧。 */
+const KNOWN_NON_RENDERED_DURABLE: ReadonlySet<string> = new Set([
+  // 上层已消费
+  "session_title",
+  "todo_write",
+  "goal_change",
+  "plan_mode",
+  "plan_wanted",
+  // 会话元事件
+  "session_started",
+  "model_selection",
+  "system_message",
+  "step_start",
+  "step_end",
+  "session_end",
+  // log-only 簿记与审计
+  "compaction_pruned",
+  "image_offload",
+  "hook_invoked",
+  "hook_result",
+  "workspace_instructions",
+  "workspace_changed",
+  "plan_run_done",
+  "approval_audited",
+  "presented",
+  "working_dir",
+  "worktree_change",
+  "team_member_change",
+  "team_task_change",
+  "fork_seed",
+  "approval_preset",
+  "feedback_record",
+  "subagent_model_selection_policy",
+  "subagent_descriptor",
+]);
+
 function applyDurable(items: ChatItem[], raw: unknown): ChatItem[] {
   const ev = asRecord(raw);
   if (!ev) return items;
+  if (typeof ev.type === "string" && KNOWN_NON_RENDERED_DURABLE.has(ev.type)) return items;
   switch (ev.type) {
     case "turn_start":
       return openTurn(items, asNumber(ev.turn));
 
     case "user_message": {
-      if (isInjected(ev.message)) return items;
+      if (isInjected(ev.message)) {
+        // 后台任务完成通知：渲染为通知行（非用户气泡），其余注入不渲染。
+        const notice = taskNotificationText(ev.message);
+        return notice === null ? items : [...items, { kind: "notice", tone: "task", text: notice }];
+      }
       const text = textBlocks(ev.message);
       const attachments = imageBlocks(ev.message);
       // 纯附件消息（无文字）同样是有效用户输入
@@ -257,7 +337,7 @@ function applyDurable(items: ChatItem[], raw: unknown): ChatItem[] {
       const call = asRecord(ev.call);
       if (!call) return items;
       const id = asString(call.id);
-      const inputText = asString(call.input);
+      const inputText = inputTextOf(call.input);
       return withStreamingTurn(openTurn(items, asNumber(ev.turn)), (t) => {
         // live ToolCallStart 已先行占位：同 id 去重并采纳 durable 全量输入，避免双行
         if (id !== "" && t.steps.some((s) => s.id === id)) {
@@ -405,6 +485,9 @@ function applyDurable(items: ChatItem[], raw: unknown): ChatItem[] {
     }
 
     default:
+      // 已知不渲染帧已在入口静默跳过（KNOWN_NON_RENDERED_DURABLE）；走到这里的
+      // 是真正未知的新帧：可见告警而非静默丢弃（契约演化时的第一现场）
+      console.warn("[chatapp] 未识别的 durable 事件帧", ev.type);
       return items;
   }
 }
@@ -514,6 +597,7 @@ export function applyFrame(items: ChatItem[], frame: AgentEventFrame): ChatItem[
       // 轮次收束摘要 → 末尾轮次块的 notice 行（非轮次场景静默跳过）
       return withLastTurn(items, (t) => ({ ...t, report: turnReportFromFrame(frame) }));
     default:
+      console.warn("[chatapp] 未识别的事件帧类型", frame.type);
       return items;
   }
 }

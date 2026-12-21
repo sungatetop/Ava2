@@ -6,10 +6,11 @@ import type { ReactNode } from "react";
 import type { ProviderInfo } from "@ava-ai/app-sdk";
 import { Popover } from "./popover";
 
-export type ApprovalPreset = "workspace-write" | "auto" | "danger-full-access";
+export type ApprovalPreset = "read-only" | "workspace-write" | "auto" | "danger-full-access";
 
 /** 审批预设目录（顺序即面板展示顺序） */
 const APPROVALS: { value: ApprovalPreset; label: string; hint: string }[] = [
+  { value: "read-only", label: "只读", hint: "所有写操作与破坏性命令都需审批" },
   { value: "workspace-write", label: "工作区写", hint: "只读与工作区内写直通；越界写、破坏性命令、网络访问需审批" },
   { value: "auto", label: "自动", hint: "常规工具调用自动放行" },
   { value: "danger-full-access", label: "全放行", hint: "跳过所有审批，谨慎使用" },
@@ -70,6 +71,14 @@ function ApprovalIcon({ preset }: { preset: ApprovalPreset }) {
       <svg {...common}>
         <path d="M12 3 2.5 20h19L12 3Z" />
         <path d="M12 9v5M12 17.5v.01" />
+      </svg>
+    );
+  }
+  if (preset === "read-only") {
+    return (
+      <svg {...common}>
+        <path d="M1.8 12S5.5 5 12 5s10.2 7 10.2 7-3.7 7-10.2 7S1.8 12 1.8 12Z" />
+        <circle cx="12" cy="12" r="3" />
       </svg>
     );
   }

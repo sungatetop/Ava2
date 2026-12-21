@@ -6,7 +6,7 @@ use super::*;
 fn idle_renders_ratio_and_model() {
     let t = Transcript::new();
     let f = Footer::Idle;
-    let line = f.render(&t, "test-model", 1000, None);
+    let line = f.render(&t, "test-model", 1000, None, "");
     assert!(line.contains("context"), "missing ratio label: {line}");
     assert!(line.contains("test-model"), "missing model: {line}");
     assert!(!line.contains(" steps"), "无轮历史不显示轮次：{line}");
@@ -16,7 +16,7 @@ fn idle_renders_ratio_and_model() {
 fn idle_appends_turn_stats_when_reported() {
     let t = Transcript::new();
     let f = Footer::Idle;
-    let line = f.render(&t, "m1", 1000, Some((3, 7)));
+    let line = f.render(&t, "m1", 1000, Some((3, 7)), "");
     assert!(line.contains("t3 · 7 steps"), "missing turn stats: {line}");
     assert!(line.ends_with(" · m1"));
 }
@@ -25,9 +25,25 @@ fn idle_appends_turn_stats_when_reported() {
 fn running_renders_elapsed_and_escape_hint() {
     let t = Transcript::new();
     let f = Footer::Running { started_at: Instant::now() };
-    let line = f.render(&t, "test-model", 1000, Some((1, 1)));
+    let line = f.render(&t, "test-model", 1000, Some((1, 1)), "");
     assert!(line.contains("running"), "missing running label: {line}");
     assert!(line.contains("Esc"), "missing escape hint: {line}");
+}
+
+#[test]
+fn idle_shows_approval_preset() {
+    let t = Transcript::new();
+    let f = Footer::Idle;
+    let line = f.render(&t, "m1", 1000, None, "read-only");
+    assert!(line.ends_with(" · m1 · read-only"), "预设段位置错误：{line}");
+}
+
+#[test]
+fn running_shows_approval_preset() {
+    let t = Transcript::new();
+    let f = Footer::Running { started_at: Instant::now() };
+    let line = f.render(&t, "m1", 1000, None, "auto");
+    assert!(line.ends_with(" · Esc 中断 · auto"), "预设段位置错误：{line}");
 }
 
 #[test]

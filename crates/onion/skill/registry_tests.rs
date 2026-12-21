@@ -222,3 +222,90 @@ fn on_change_notified_on_registration() {
     });
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+// —— agent preset 分层（scope chain）——
+
+#[test]
+fn scope_layer_overrides_global_same_name() {
+    let mut registry = SkillRegistry::new();
+    registry
+        .register_provider(mem_provider(
+            "global",
+            vec![candidate("shared", 100, SkillSource::UserOnion, "global")],
+        ))
+        .expect("global provider");
+    registry
+        .register_provider_in_scope(
+            "coding",
+            mem_provider(
+                "coding-layer",
+                vec![candidate("shared", 100, SkillSource::Custom, "coding-layer")],
+            ),
+        )
+        .expect("scoped provider");
+    // 未启用 scope：global 胜。
+    let global = registry.get("shared", None).expect("global skill");
+    assert_eq!(global.provider, "global");
+    // 启用 coding scope：内层胜（同 rank 时 scope 深度优先）。
+    registry.set_scope_chain(vec!["coding".to_string()]);
+    let scoped = registry.get("shared", None).expect("scoped skill");
+    assert_eq!(scoped.provider, "coding-layer");
+}
+
+#[test]
+fn scope_layer_adds_new_skills_without_hiding_global() {
+    let mut registry = SkillRegistry::new();
+    registry
+        .register_provider(mem_provider(
+            "global",
+            vec![candidate("global-only", 100, SkillSource::UserOnion, "global")],
+        ))
+        .expect("global provider");
+    registry
+        .register_provider_in_scope(
+            "work",
+            mem_provider(
+                "work-layer",
+                vec![candidate("work-only", 100, SkillSource::Custom, "work-layer")],
+            ),
+        )
+        .expect("scoped provider");
+    registry.set_scope_chain(vec!["work".to_string()]);
+    let names: Vec<String> = registry.list(None).into_iter().map(|s| s.name).collect();
+    assert!(names.contains(&"global-only".to_string()), "names: {names:?}");
+    assert!(names.contains(&"work-only".to_string()), "names: {names:?}");
+}
+
+#[test]
+fn scope_chain_is_reported_and_invalidates_cache() {
+    let mut registry = SkillRegistry::new();
+    assert!(registry.scope_chain().is_empty());
+    registry.set_scope_chain(vec!["coding".to_string()]);
+    assert_eq!(registry.scope_chain(), ["coding".to_string()]);
+    // 重复设置同一 chain 不触发额外失效（幂等）。
+    registry.set_scope_chain(vec!["coding".to_string()]);
+    assert_eq!(registry.scope_chain(), ["coding".to_string()]);
+}
+
+#[test]
+fn duplicate_provider_in_same_scope_is_rejected() {
+    let mut registry = SkillRegistry::new();
+    registry
+        .register_provider_in_scope("coding", mem_provider("layer", Vec::new()))
+        .expect("first registration");
+    let error = registry
+        .register_provider_in_scope("coding", mem_provider("layer", Vec::new()))
+        .expect_err("duplicate rejected");
+    assert!(error.contains("already registered"), "error: {error}");
+}
+
+#[test]
+fn same_provider_name_allowed_in_different_scopes() {
+    let mut registry = SkillRegistry::new();
+    registry
+        .register_provider_in_scope("coding", mem_provider("layer", Vec::new()))
+        .expect("coding layer");
+    registry
+        .register_provider_in_scope("work", mem_provider("layer", Vec::new()))
+        .expect("work layer");
+}

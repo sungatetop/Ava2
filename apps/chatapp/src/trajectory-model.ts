@@ -2,7 +2,7 @@
 // 设计参考 ava_square TrajectoryView：泳道概览按序号等宽排布（不表达时长）、
 // 回合分组记录表（tag chip + 单行摘要 + 右对齐指标 + 可展开详情）。
 import type { ChatItem, TurnItem } from "./chat-types";
-import { firstLine, turnUsageOf } from "./format";
+import { firstLine, toolInputSummary, turnUsageOf } from "./format";
 
 /** 记录类别：泳道与色标共用（kind 语义对齐 ava_square trajectory.js） */
 export type TrajKind = "user" | "message" | "thinking" | "tool" | "system" | "context" | "error";
@@ -171,7 +171,7 @@ function cellsFromTurn(item: TurnItem, turn: number): TrajCell[] {
         kind: "tool",
         tag: TAG_BY_KIND.tool,
         title: step.name,
-        summary: step.inputText.trim() ? firstLine(step.inputText, 100) : undefined,
+        summary: toolInputSummary(step.inputText, 100) || undefined,
         detail: toolDetail(step.inputText, step.resultText),
         ok: step.running ? undefined : !step.isError,
         running: step.running,

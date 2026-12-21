@@ -58,10 +58,14 @@ pub struct FrameInput<'a> {
     pub feedback: &'a [String],
     /// overlay 行（/model 选择器 / 表单 / 问题面板，携带样式）。
     pub overlay: &'a [Line],
-    /// prompt 行（编辑器输入，`> ` 前缀 + 缓冲）。
+    /// prompt 原文（编辑器缓冲，可含 `\n`；`> ` 前缀若存在会被剥掉）。
     pub prompt: String,
-    /// 编辑器光标列（`> ` 前缀口径；组装时换算为边框内绝对列）。
+    /// 光标所在**逻辑行**（0 基，相对 prompt 行序）。
+    pub cursor_row: usize,
+    /// 编辑器光标列（行内显示列，含输入框左侧 `│ ` 的 2 列）。
     pub cursor_col: u16,
+    /// 反向搜索态提示行（`Ctrl+R` 搜索中展示于输入框上方）。
+    pub search: Option<String>,
     /// footer 行（idle/running 双态，可带 model 名 accent 高亮）。
     pub footer: Line,
     /// 视图级开关（推理显隐 / 工具卡片展开，§7.3）。
@@ -114,8 +118,12 @@ pub fn assemble(input: FrameInput<'_>) -> Frame {
         ));
     }
     content.extend(input.hints);
+    // 反向搜索提示行（紧贴输入框上方，随内容段滚动）。
+    if let Some(search) = &input.search {
+        content.push(Line::styled(search.clone(), Style::new().color(Color::Cyan)));
+    }
 
-    // —— 固定段：输入框（满宽圆角边框三行）+ footer，恒驻屏底 ——
+    // —— 固定段：输入框（满宽圆角边框 + N 行正文）+ footer，恒驻屏底 ——
     // 右侧留 1 列防换行；颜色提示状态——idle dim / 轮在飞 Yellow；空闲空缓冲
     // 显示 placeholder。
     let w_total = (input.width as usize).max(8).saturating_sub(1);
@@ -125,26 +133,28 @@ pub fn assemble(input: FrameInput<'_>) -> Frame {
     } else {
         Style::new().dim()
     };
-    let buffer = input
-        .prompt
-        .strip_prefix("> ")
-        .unwrap_or(input.prompt.as_str());
-    let body = if buffer.is_empty() && !input.streaming {
-        PLACEHOLDER.to_string()
+    let buffer = input.prompt.strip_prefix("> ").unwrap_or(input.prompt.as_str());
+    // 多行：按 `\n` 切分，每行独立占一行输入框正文；空缓冲显示 placeholder。
+    let rows: Vec<&str> = if buffer.is_empty() {
+        // 空闲显占位符；轮在飞时留空（避免与流式内容混淆）。
+        vec![if input.streaming { "" } else { PLACEHOLDER }]
     } else {
-        truncate_width(buffer, inner)
+        buffer.split('\n').collect()
     };
-    let pad = " ".repeat(inner.saturating_sub(display_width(&body)));
+    let mut pinned = Vec::with_capacity(rows.len() + 3);
+    pinned.push(Line::styled(format!("╭{}╮", "─".repeat(w_total - 2)), border));
+    // 光标行在正文中的位置（空缓冲恒为第 0 行），供宿主定位终端光标。
+    let cursor_row_in_box = input.cursor_row.min(rows.len().saturating_sub(1));
+    for text in &rows {
+        let text = truncate_width(text, inner);
+        let pad = " ".repeat(inner.saturating_sub(display_width(&text)));
+        pinned.push(Line::styled(format!("│ {text}{pad} │"), border));
+    }
+    pinned.push(Line::styled(format!("╰{}╯", "─".repeat(w_total - 2)), border));
+    pinned.push(input.footer);
     // 光标列（0 基）：输入行缓冲（无 `> ` 前缀）从第 2 列（`│ `）开始显示；
-    // 编辑器 `cursor_col` 的 `> ` 前缀 2 列恰与 `│ ` 的 2 列抵消，故直接复用，
-    // 无需再加偏移；clamp 到框内正文右缘。
+    // 编辑器 `cursor` 的列口径已含该 2 列，无需再加偏移；clamp 到框内右缘。
     let cursor_col = input.cursor_col.min(w_total as u16 - 2);
-    let pinned = vec![
-        Line::styled(format!("╭{}╮", "─".repeat(w_total - 2)), border),
-        Line::styled(format!("│ {body}{pad} │"), border),
-        Line::styled(format!("╰{}╯", "─".repeat(w_total - 2)), border),
-        input.footer,
-    ];
 
     // —— 视口：内容段窗口切片（冻结顶结算）——
     // 底部留 1 行防自然滚动错位；输入框 + footer 占据其余行，内容段分享剩余。
@@ -177,7 +187,8 @@ pub fn assemble(input: FrameInput<'_>) -> Frame {
     };
 
     let mut lines = window;
-    let prompt_row = lines.len() + 1;
+    // 光标宿主行：边框顶行之后 + 光标在正文中的行序。
+    let prompt_row = lines.len() + 1 + cursor_row_in_box;
     lines.extend(pinned);
     Frame {
         lines,

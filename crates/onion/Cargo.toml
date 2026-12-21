@@ -36,6 +36,8 @@ http = { workspace = true }
 onion-jobs = { path = "../onion-jobs" }
 # 持久终端后端（terminal_* 6 件，Windows 走 ConPTY）。
 portable-pty = { workspace = true }
+# 会话日志归档压缩（session_archive：超阈值日志压成 `.jsonl.zst`）。
+zstd = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # 会话写租约 flock 分支。

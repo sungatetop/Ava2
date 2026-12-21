@@ -114,18 +114,24 @@ impl GoalService {
 
     /// 记录下一轮已真实进入历史（driver 驱动 run 返回后调用）。
     /// 经 durable 事件推进 round（严格校验）。
-    pub fn record_round_entered(&self) -> Result<(), GoalError> {
+    ///
+    /// `expected_round` 是**已烘焙进续轮消息**的轮号（attempt 身份）：CAS 校验
+    /// 它必须等于 `rounds_started + 1`。若在 `round_source()` 与本次调用之间
+    /// 目标被并发推进（另一 driver / 人工 resume），此处会以
+    /// [`GoalError::RoundNotAdmitted`] 拒绝——避免「旧消息配新轮号」的错配
+    /// （旧 checkpoint 注入新 round 的 race）。
+    pub fn record_round_entered(&self, expected_round: u32) -> Result<(), GoalError> {
         let source = self
             .round_source()
-            .ok_or(GoalError::RoundNotAdmitted { round: 0 })?;
-        let (goal_id, revision, round) = match source {
-            crate::types::MessageSource::GoalRound { goal_id, revision, round } => {
-                (goal_id, revision, round)
+            .ok_or(GoalError::RoundNotAdmitted { round: expected_round })?;
+        let (goal_id, revision) = match source {
+            crate::types::MessageSource::GoalRound { goal_id, revision, .. } => {
+                (goal_id, revision)
             }
             _ => unreachable!(),
         };
         let mut state = lock(&self.state);
-        state.advance_round(&goal_id, revision, round)?;
+        state.advance_round(&goal_id, revision, expected_round)?;
         // 落 durable 事件：round 推进不改变快照，只更新 rounds_started 计数器。
         let snapshot = state.snapshot.clone();
         let rounds_started = state.rounds_started;

@@ -1,8 +1,8 @@
 //! `GET /v1/sessions/{id}/events`：会话事件 SSE 流。
 //!
 //! 首帧 `snapshot`（durable 事件全量，重连对齐），随后逐条转发会话帧
-//! （`durable` / `live` / `*_requested` / `turn_report` / `session_closed`）。
-//! 帧 `event:` 名与 payload 的 `type` 标签一致。
+//! （`durable` / `live` / `*_requested` / `turn_report` / `inputs_cancelled` /
+//! `session_closed`）。帧 `event:` 名与 payload 的 `type` 标签一致。
 
 use axum::extract::{Path, State};
 use axum::response::sse::{Event as SseFrame, KeepAlive, Sse};

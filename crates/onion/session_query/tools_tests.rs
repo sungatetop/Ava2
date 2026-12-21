@@ -14,7 +14,7 @@ use crate::session_query::{EventRecord, read_session_events};
 use crate::types::ToolCall;
 
 fn caller(id: &str, recorded_events: u64) -> CallerContext {
-    CallerContext { id: id.to_string(), recorded_events }
+    CallerContext { id: id.to_string(), recorded_events, live: Vec::new() }
 }
 
 fn call(input: serde_json::Value) -> ToolCall {
@@ -66,9 +66,84 @@ fn write_session_started(dir: &std::path::Path, id: &str, started_ts: u64, messa
     file
 }
 
+/// 双源口径：当前会话的 live 内存快照补齐磁盘缺失的尾部事件
+/// （磁盘写失败 / 撕裂尾截断窗口内内存领先时，刚发生的事仍可查到）。
+#[test]
+fn current_session_merges_live_tail_over_disk() {
+    let dir = std::env::temp_dir().join(format!("onion_sq_live_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // 磁盘只有 2 条事件。
+    write_session(&dir, "cur", &["alpha on disk", "beta on disk"]);
+    // 内存快照有 3 条（第 3 条尚未落盘）。
+    let live = vec![
+        EventRecord {
+            seq: 1,
+            ts: 0,
+            event: SessionEvent::SystemMessage { turn: 0, step: 0, message: "alpha on disk".into() },
+        },
+        EventRecord {
+            seq: 2,
+            ts: 0,
+            event: SessionEvent::SystemMessage { turn: 0, step: 0, message: "beta on disk".into() },
+        },
+        EventRecord {
+            seq: 3,
+            ts: 0,
+            event: SessionEvent::SystemMessage { turn: 0, step: 0, message: "gamma live only".into() },
+        },
+    ];
+    let ctx = CallerContext { id: "cur".to_string(), recorded_events: 3, live };
+    let text = execute_event_search(
+        &dir,
+        &ctx,
+        &call(json!({ "query": "gamma" })),
+        "gamma",
+        100,
+        &SearchFilter::default(),
+        None,
+    )
+    .unwrap();
+    assert!(
+        text.contains("gamma live only"),
+        "live-only tail event must be searchable, got: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 非当前会话只用磁盘（不混入调用方内存快照）。
+#[test]
+fn other_session_uses_disk_only() {
+    let dir = std::env::temp_dir().join(format!("onion_sq_disk_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_session(&dir, "other", &["alpha"]);
+    // 调用方内存里有一条 other 会话没有的内容。
+    let live = vec![EventRecord {
+        seq: 1,
+        ts: 0,
+        event: SessionEvent::SystemMessage { turn: 0, step: 0, message: "leaked".into() },
+    }];
+    let ctx = CallerContext { id: "cur".to_string(), recorded_events: 1, live };
+    let text = execute_event_search(
+        &dir,
+        &ctx,
+        &call(json!({ "session_id": "other", "query": "leaked" })),
+        "leaked",
+        100,
+        &SearchFilter::default(),
+        None,
+    )
+    .unwrap();
+    assert!(
+        !text.contains("leaked"),
+        "other session must not see caller live snapshot, got: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 从结果页提取 `Next cursor:` 令牌并解码为 `SearchCursor`。
-fn extract_cursor(page: &str) -> SearchCursor {
-    let token = page.split("Next cursor: ").nth(1).unwrap().trim().to_string();
+fn extract_cursor(page: &str) -> SearchCursor {    let token = page.split("Next cursor: ").nth(1).unwrap().trim().to_string();
     decode_cursor(&token).unwrap()
 }
 

@@ -11,6 +11,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use onion_jobs::{JobId, JobKind, JobOutcome, JobRegistry, JobSpec, OutputRing};
 use serde_json::{json, Value};
@@ -130,6 +131,11 @@ impl ToolPort for WorkflowTool {
     fn risk(&self) -> ToolRisk {
         // 派生 subagent（可能写入工作区），与 subagent 工具同级。
         ToolRisk::WorkspaceWrite
+    }
+
+    /// 前台编排串行/并发派发多个子代理，远超 60s 统一预算。
+    fn timeout_override(&self) -> Option<Duration> {
+        Some(Duration::from_secs(600))
     }
 
     fn execute(&self, call: ToolCall, cancel: CancellationToken) -> BoxFuture<Result<Vec<ContentBlock>, String>> {

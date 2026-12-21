@@ -67,10 +67,12 @@ export interface UserItem {
   optimistic?: boolean;
 }
 
-/** 斜杠命令本地回执（不投递给 agent，仅消息流展示；tone 区分成败） */
+/** 通知行：斜杠命令本地回执 / 子代理异常 / 后台任务完成通知（不投递给 agent，仅消息流展示）。
+ *  tone 决定外观：`info` 普通回执、`error` 失败、`task` 宿主注入的后台任务通知
+ *  （系统产生而非用户触发，须与本地回执视觉区分）。 */
 export interface NoticeItem {
   kind: "notice";
-  tone: "info" | "error";
+  tone: "info" | "error" | "task";
   text: string;
 }
 

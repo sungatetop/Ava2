@@ -181,6 +181,28 @@ fn wire_replays_last_of_both_event_kinds() {
 }
 
 #[test]
+fn extra_roots_extend_writable_roots() {
+    // `--add-dir`：额外可写根与权限根并列参与写类遏制，可写性生效、越界仍拒绝。
+    let root = temp_root("add_dir_root");
+    let extra = std::env::temp_dir().join(format!("onion_cwd_add_dir_extra_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&extra);
+    std::fs::create_dir_all(&extra).unwrap();
+    let cwd = SessionCwd::new(root.clone()).with_extra_roots(vec![extra.clone()]);
+    assert_eq!(cwd.extra_roots(), [extra.clone()]);
+    let target = extra.join("note.txt");
+    assert_eq!(cwd.resolve(target.to_str().unwrap()).unwrap(), target);
+    // 重复追加去重；非额外根之外的路径仍拒绝。
+    let cwd = cwd.with_extra_roots(vec![extra.clone()]);
+    assert_eq!(cwd.extra_roots().len(), 1);
+    let outside = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("outside_extra.txt");
+    assert!(cwd.resolve(outside.to_str().unwrap()).is_err());
+    // 额外根不改变权限根本身（cwd 仍只能在根内移动）。
+    assert!(cwd.set(extra.clone()).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&extra);
+}
+
+#[test]
 fn wire_falls_back_when_replayed_outside_root() {
     let root = temp_root("replay_outside");
     let session = Arc::new(SessionLog::in_memory());

@@ -75,8 +75,9 @@ fn budget_exhaustion_blocks_with_round_limit() {
 
     // 预算未耗尽：可续轮
     assert!(driver.should_continue());
-    assert!(driver.continuation_input().is_some());
-    driver.record_round().unwrap();
+    let continuation = driver.continuation_input().unwrap_or_else(|| panic!("continuation expected"));
+    assert_eq!(continuation.round, 1);
+    driver.record_round(continuation.round).unwrap();
 
     // 预算耗尽：should_continue 仍为 true（drivable 不含预算），
     // continuation_input 返回 None 并落 round-limit block。

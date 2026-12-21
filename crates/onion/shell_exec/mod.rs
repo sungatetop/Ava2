@@ -16,6 +16,7 @@ use onion_jobs::{JobId, SessionId};
 
 pub mod background;
 pub mod oneshot;
+pub mod persistent;
 pub mod sandbox;
 
 /// shell 方言（`bash` / `pwsh` 为两个独立工具，共享本 seam）。
@@ -89,6 +90,19 @@ impl ShellDialect {
             // bash 无持久进程，超时须保守（长构建类命令可由 run_in_background 承接）。
             ShellDialect::Bash => Duration::from_secs(120),
             ShellDialect::Pwsh => Duration::from_secs(120),
+        }
+    }
+
+    /// 当前平台的原生方言：Windows → PowerShell，其余 → bash。
+    ///
+    /// 单一判定点（此前散在装配层的 `if cfg!(windows) { PwshTool } else { BashTool }`）：
+    /// 宿主侧直通命令（[`crate::input_prefix`]）也需要同一判定，避免两处各写一遍
+    /// 而在某一边漏改。
+    pub fn native() -> Self {
+        if cfg!(windows) {
+            ShellDialect::Pwsh
+        } else {
+            ShellDialect::Bash
         }
     }
 }

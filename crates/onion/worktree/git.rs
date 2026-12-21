@@ -13,7 +13,10 @@ use crate::worktree::WorktreeError;
 /// 运行一个 git 命令，返回 `(exit_code, stdout)`。
 ///
 /// 不抛错：git 退出非零时返回 exit_code，由调用方决定 fail-open / fail-closed。
-async fn git(args: &[&str], cwd: &Path) -> Result<(i32, String), WorktreeError> {
+///
+/// `pub(crate)`：`onion::diff`（`/diff` 命令）复用同一套子进程约定
+/// （`-C` 不依赖进程 cwd、禁凭据弹窗、stdin null），避免第二份 git 调用分叉。
+pub(crate) async fn git(args: &[&str], cwd: &Path) -> Result<(i32, String), WorktreeError> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.args(args)
         .current_dir(cwd)

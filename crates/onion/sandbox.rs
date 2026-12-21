@@ -119,6 +119,24 @@ impl Sandbox {
         Ok(ContentBlock::Image { image_url: format!("data:{mime};base64,{}", base64_encode(&data)) })
     }
 
+    /// 批量读图片（保持入参顺序）并统一过上下文预算链路。
+    ///
+    /// 首条消息附件（CLI `--image` / TUI 粘贴图片路径）共用入口：单张走
+    /// [`Sandbox::read_image`]，随后经 [`crate::media::budget_blocks_async`] 统一
+    /// 限幅（超像素/超字节降采样重编码，解码失败降级文本占位）——与 `read_image`
+    /// 工具同一条链路，不做第二套限幅实现。空输入返回空 `Vec`（调用方据此走
+    /// 纯文本快路径，零额外开销）。
+    pub async fn read_images(&self, inputs: &[String]) -> Result<Vec<ContentBlock>, String> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut blocks = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            blocks.push(self.read_image(input).await?);
+        }
+        Ok(crate::media::budget_blocks_async(blocks).await)
+    }
+
     /// 受控改写（`edit` 语义）：唯一 literal replace。
     ///
     /// `stale_token` 为观测门禁给出的过期凭证（Some = 观测版本与当前内容不一致，
@@ -310,7 +328,7 @@ fn is_pruned_dir_name(name: &str) -> bool {
     matches!(name, "target" | "node_modules" | ".git")
 }
 
-fn is_image(path: &Path) -> bool {
+pub(crate) fn is_image(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"))

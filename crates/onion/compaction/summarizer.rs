@@ -96,6 +96,7 @@ pub async fn summarize_with_llm(
         tools: Vec::new(),
         max_tokens: config.max_tokens,
         temperature: config.temperature,
+        response_format: None,
         starts_request_series: false,
     };
     let mut stream = llm.stream(&draft, cancel).await;

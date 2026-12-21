@@ -5,19 +5,18 @@
 //! （内部 println! 直出终端），自实现无打印版本（同一投影语义：persist
 //! wanted + busy 挂 pending / 空闲立即生效）。
 //!
-//! 命令面（对齐 onion-cli main.rs 头注）：
+//! 命令面（单一目录 `onion::command`，与 onion-cli / 边车命令表同源）：
 //! - 普通文本：闲时直达开轮，忙时 followup 排队（一条排队消息 = 一轮）
-//! - `/steer <msg>` / `/inject <msg>` / `/followup <msg>` / `/compact`
-//! - `/agent [id]` / `/permission [preset]` / `/approve` / `/deny`
-//! - `/answer <id> <value>` / `/goal [objective|pause|resume|complete|clear]`
-//! - `/plan [off|<msg>]` / `/new` / `/resume [id]` / `/exit`
-//! - `/status`（Phase B 接入，见 design §10）
+//! - host 业务命令：`/compact` / `/goal` / `/plan` / `/permission` / `/feedback`
+//! - 客户端命令：`/steer` `/inject` `/followup` `/agent` `/model` `/provider`
+//!   `/approve` `/deny` `/answer` `/status` `/new` `/resume` `/exit`
+//! - 别名与中文拼写（`/目标` 等）由目录统一归一，分发只认规范名。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::collections::VecDeque;
 
-use onion::assemble::{build_approval_config, Assembled};
+use onion_runtime::assemble::{build_approval_config, Assembled};
 use onion::approval::{ApprovalConfig, ApprovalDecision};
 use onion::ask_user::types::{AskUserAnswer, AskUserAnswerItem, AskUserQuestion};
 use onion::goal::driver::GoalRoundDriver;
@@ -67,6 +66,25 @@ pub enum Action {
 /// 多于此的行会被 `FeedbackRing` 淘汰，故显式截断避免"列表被静默吃掉"）。
 const RESUME_LIST_LIMIT: usize = 6;
 
+/// `!` 直通命令在反馈区最多展示的输出行数（反馈区只有 8 行容量，
+/// 超出仅留尾部并提示省略行数；完整输出仍可由 spill 路径取回）。
+const BANG_OUTPUT_MAX_LINES: usize = 12;
+
+/// Shift+Tab 快捷循环的档位顺序（宽 → 严 → 宽）。
+///
+/// `custom` 不在其中：它是装配侧覆盖的组合档，没有自洽的「下一档」语义，
+/// 循环时遇到（例如经 `/permission custom` 进入）从 `read-only` 重新起转。
+pub const CYCLE_PRESETS: [&str; 4] =
+    ["read-only", "workspace-write", "auto", "danger-full-access"];
+
+/// 循环中的下一档：`current` 不在循环表内（含 `custom`）→ 回到首档。
+pub fn next_preset(current: &str) -> &'static str {
+    match CYCLE_PRESETS.iter().position(|name| *name == current) {
+        Some(index) => CYCLE_PRESETS[(index + 1) % CYCLE_PRESETS.len()],
+        None => CYCLE_PRESETS[0],
+    }
+}
+
 /// 命令分发上下文：装配产物 + 待答复一次性句柄。
 /// 生命周期同装配（会话切换 = 整体重建）。
 pub struct Commands {
@@ -105,6 +123,11 @@ pub struct Commands {
     pub pending_plan_review: Option<oneshot::Sender<PlanVerdict>>,
     /// 在飞 ask_user 问询（timed 超时后答复改为注入 inbox）。
     pub pending_ask_user: Option<PendingAskUser>,
+    /// 会话目录句柄（粘贴图片路径 → 多模态块的沙箱解析基准，与工具同源）。
+    pub session_cwd: Arc<onion::session_cwd::SessionCwd>,
+    /// 一次性 shell 执行器（与 shell 工具同一实例）：`!` 直通命令复用同一条
+    /// 执行通路（超时 / 截断 / spill / OS 沙箱策略同源）。
+    pub shell_executor: Arc<onion::shell_exec::oneshot::OneshotExecutor>,
 }
 
 /// 宿主通道（main 循环 select! 消费）：待答复请求的接收端。
@@ -162,15 +185,25 @@ impl Commands {
             pending_approval: None,
             pending_plan_review: None,
             pending_ask_user: None,
+            session_cwd: a.session_cwd,
+            shell_executor: a.shell_executor,
         };
         (commands, channels)
     }
 
     /// 分发一行输入：斜杠命令或普通消息。
     /// 反馈行进 Feedback（宿主渲染），驱动动作经 Action 返回。
-    pub async fn dispatch(&mut self, line: &str) -> (Feedback, Action) {
+    ///
+    /// `attachments` 为宿主暂存的待投递图片路径（粘贴带入的本地图片）：只有落到
+    /// **普通消息**分支才被消费——此时才装载图片块（路径非法即反馈报错、附件保留）
+    /// 并随消息一并投递；命令分支不消费，附件继续挂在宿主侧等下一次消息。
+    pub async fn dispatch(
+        &mut self,
+        line: &str,
+        attachments: &mut Vec<String>,
+    ) -> (Feedback, Action) {
         let mut fb = Feedback::new();
-        let action = self.route(line, &mut fb).await;
+        let action = self.route(line, attachments, &mut fb).await;
         (fb, action)
     }
 
@@ -181,7 +214,27 @@ impl Commands {
             || self.pending_ask_user.is_some()
     }
 
-    async fn route(&mut self, line: &str, fb: &mut Feedback) -> Action {
+    async fn route(
+        &mut self,
+        line: &str,
+        attachments: &mut Vec<String>,
+        fb: &mut Feedback,
+    ) -> Action {
+        // 单一命令目录（`onion::command`）：别名 / 中文拼写归一为规范名与规范
+        // 参数串，后续分支只认规范写法（与 onion-cli / 边车命令表同源）。
+        let normalized = onion::command::parse(line).map(|invocation| {
+            if invocation.args.is_empty() {
+                format!("/{}", invocation.spec.name)
+            } else {
+                format!("/{} {}", invocation.spec.name, invocation.args)
+            }
+        });
+        let line = normalized.as_deref().unwrap_or(line);
+        // 行首 `!`：本地直通命令，只回显结果、不进模型上下文、不开轮
+        //（对齐 Claude Code 的 `!` 语义；与 CLI / 边车共用内核 `input_prefix`）。
+        if let Some(bang) = onion::input_prefix::Bang::parse(line) {
+            return self.cmd_bang(&bang, fb).await;
+        }
         if line == "/exit" || line == "exit" || line == "/quit" {
             return Action::Quit;
         }
@@ -242,16 +295,163 @@ impl Commands {
         if line == "/status" {
             return self.cmd_status(fb);
         }
+        if line == "/usage" {
+            // 本地只读视图：与 CLI 共用内核聚合（`onion::usage`），不落事件。
+            let summary = onion::usage::summarize(&self.runtime.session().snapshot());
+            for text in summary.render(self.context_window_tokens).lines() {
+                fb.push(text.to_string());
+            }
+            return Action::Continue;
+        }
+        if line == "/diff" {
+            // 展示层：diff 由 git 计算，宿主只渲染（与 CLI 共用 `onion::diff`）。
+            let cwd = self.session_cwd.current();
+            match onion::diff::collect(&cwd).await {
+                Ok(report) => {
+                    for text in report.render(onion::diff::MAX_DIFF_CHARS).lines() {
+                        fb.push(text.to_string());
+                    }
+                }
+                Err(error) => fb.push(format!("（{error}）")),
+            }
+            return Action::Continue;
+        }
         if line == "/model" || line.starts_with("/model ") {
             return self.cmd_model(line, fb);
         }
         if line == "/provider" || line.starts_with("/provider ") {
             return self.cmd_provider(line, fb);
         }
+        if line == "/feedback" || line.starts_with("/feedback ") {
+            return self.cmd_feedback(line, fb);
+        }
+        if line == "/export" || line.starts_with("/export ") {
+            // 与 CLI 共用内核导出（`onion::export`）：同一份日志 → 同一份 markdown。
+            let session = self.runtime.session();
+            let events = session.snapshot();
+            let cwd = self.session_cwd.current();
+            let requested = line.strip_prefix("/export").unwrap_or_default().trim();
+            let target = if requested.is_empty() {
+                cwd.join(onion::export::default_filename(
+                    &events,
+                    onion::session::epoch_millis(),
+                ))
+            } else {
+                onion::export::resolve_target(&cwd, requested)
+            };
+            let markdown = onion::export::render_markdown(&events, session.session_id());
+            match onion::export::write_new(&target, &markdown) {
+                Ok(()) => fb.push(format!("（已导出到 {}）", target.display())),
+                Err(error) => fb.push(format!("（导出失败：{error}）")),
+            }
+            return Action::Continue;
+        }
+        if line == "/init" {
+            // 与 CLI 共用内核 prompt（`onion::init`）：本地只判定是否已存在。
+            let cwd = self.session_cwd.current();
+            let (path, target) = onion::init::resolve(&cwd);
+            fb.push(format!(
+                "（{}：{}）",
+                match target {
+                    onion::init::InitTarget::Missing => "将创建",
+                    onion::init::InitTarget::Exists => "已存在，仅提改进建议",
+                },
+                path.display()
+            ));
+            return self.cmd_queue(&onion::init::prompt(target), fb);
+        }
+        if line == "/memory" || line.starts_with("/memory ") {
+            // 与 CLI 共用内核记忆读面（`onion::memory_cmd`）。
+            let cwd = self.session_cwd.current();
+            let arg = line.strip_prefix("/memory").unwrap_or_default().trim();
+            match onion::memory_cmd::overview(&cwd) {
+                Ok(view) => {
+                    if arg.is_empty() {
+                        for text in view.render().lines() {
+                            fb.push(text.to_string());
+                        }
+                    } else {
+                        match onion::memory_cmd::resolve_target(&view, arg) {
+                            Some(path) => {
+                                let path = path.to_path_buf();
+                                match onion::memory_cmd::editor_command() {
+                                    Some(editor) => {
+                                        match std::process::Command::new(&editor)
+                                            .arg(&path)
+                                            .spawn()
+                                        {
+                                            Ok(_) => fb.push(format!(
+                                                "（已用 {editor} 打开 {}）",
+                                                path.display()
+                                            )),
+                                            Err(error) => fb.push(format!(
+                                                "（打开失败：{error}；文件路径：{}）",
+                                                path.display()
+                                            )),
+                                        }
+                                    }
+                                    None => fb.push(format!(
+                                        "（未配置 $VISUAL / $EDITOR；文件路径：{}）",
+                                        path.display()
+                                    )),
+                                }
+                            }
+                            None => fb.push(format!("（无此记忆文件：{arg}；/memory 列出全部）")),
+                        }
+                    }
+                }
+                Err(error) => fb.push(format!("（读取记忆失败：{error}）")),
+            }
+            return Action::Continue;
+        }
+        // 走到这里说明没有分支消费该输入：若它仍是目录内已注册命令，说明本宿主
+        // 未实现（前端能力差异），明确回执而非静默投给模型。
+        if let Some(spec) = line
+            .strip_prefix('/')
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(onion::command::find)
+        {
+            fb.push(format!("（{} 由其它前端提供，当前未实现）", spec.usage));
+            return Action::Continue;
+        }
+        // 未注册的斜杠输入：明确回执（不静默投给模型）；路径样输入仍按消息处理。
+        if let Some(token) = onion::command::unknown_token(line) {
+            fb.push(format!("（未知命令 /{token}）"));
+            return Action::Continue;
+        }
         // 普通消息：统一经 inbox 投递 + 唤醒（followup），
         // 由 main 消费 Action::Kick 开轮（忙时排队，轮收尾后自动续轮）。
         // 排队成功的提示不打印（transcript 会展示该消息，画面清爽）。
-        match self.runtime.inbox().followup(AgentMessage::user(line)) {
+        // 暂存附件在此申领：装载失败（路径非法/非图片）→ 反馈报错且附件保留
+        // （fail-loud，不静默丢弃，也不让消息与附件错配）。
+        let images = if attachments.is_empty() {
+            Vec::new()
+        } else {
+            match onion::sandbox::Sandbox::with_cwd(self.session_cwd.clone())
+                .read_images(attachments)
+                .await
+            {
+                Ok(images) => {
+                    attachments.clear();
+                    images
+                }
+                Err(error) => {
+                    fb.push(format!("（附件装载失败：{error}；附件保留，重发即可）"));
+                    return Action::Continue;
+                }
+            }
+        };
+        // 行内 `@path` 提及：命中的文件内容内联进本条消息（图片走多模态块），
+        // 模型不必再调 read；解析失败静默丢弃（打错的路径不该让消息发不出去）。
+        let sandbox = onion::sandbox::Sandbox::with_cwd(self.session_cwd.clone());
+        let raws = onion::input_prefix::scan_mentions(line);
+        let mentions = onion::input_prefix::resolve_mentions(&sandbox, &raws);
+        let mut message = onion::input_prefix::inline_mentions(&sandbox, line, &mentions).await;
+        // 提及图片先内联、粘贴附件图片追加在后（两者同为多模态块）。
+        if !images.is_empty() {
+            message.blocks.extend(images);
+        }
+        match self.runtime.inbox().followup(message) {
             Ok(()) => {}
             Err(error) => fb.push(format!("（投递失败：{error}）")),
         }
@@ -355,17 +555,58 @@ impl Commands {
         Action::Continue
     }
 
+    /// 当前审批预设名（footer 状态栏展示；也是 Shift+Tab 循环的起点）。
+    pub fn current_preset_name(&self) -> String {
+        self.approval_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .preset
+            .name
+            .clone()
+    }
+
+    /// 应用审批预设：白名单校验 → 重建 `ApprovalConfig` 并写回共享句柄。
+    ///
+    /// `/permission <name>` 与 `Shift+Tab` 快捷循环共用本方法，保证两条入口
+    /// 语义完全一致（沙箱允许集 + 审批策略即时生效，不动工具注册表）。
+    fn apply_preset(&mut self, preset_name: &str) -> Result<(), String> {
+        if !ApprovalConfig::is_known(preset_name) {
+            return Err(format!(
+                "未知预设 {preset_name}，可选：{}",
+                ApprovalConfig::PRESET_NAMES.join(" | ")
+            ));
+        }
+        let rebuilt =
+            build_approval_config(preset_name, &self.reviewer_llm, &self.reviewer_model);
+        let mut guard = self
+            .approval_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = rebuilt;
+        drop(guard);
+        Ok(())
+    }
+
+    /// Shift+Tab 快捷入口：按 [`CYCLE_PRESETS`] 循环到下一档审批预设。
+    ///
+    /// 与 `/permission <name>` 共用 [`Commands::apply_preset`]，语义完全一致。
+    pub fn cycle_permission(&mut self, fb: &mut Feedback) -> Action {
+        let next = next_preset(&self.current_preset_name());
+        match self.apply_preset(next) {
+            Ok(()) => fb.push(format!(
+                "（审批预设 → {next}：沙箱允许集与审批策略即时生效）"
+            )),
+            Err(message) => fb.push(format!("（{message}）")),
+        }
+        Action::Continue
+    }
+
     /// /permission [preset]：审批预设切换（空参列出当前 + 可选）。
     fn cmd_permission(&mut self, line: &str, fb: &mut Feedback) -> Action {
         if line == "/permission" {
-            let current = self
-                .approval_config
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let name = current.preset.name.clone();
-            drop(current);
             fb.push(format!(
-                "（当前审批预设：{name}；可选：{}）",
+                "（当前审批预设：{}；可选：{}；Shift+Tab 快捷循环）",
+                self.current_preset_name(),
                 ApprovalConfig::PRESET_NAMES.join(" | ")
             ));
             return Action::Continue;
@@ -373,21 +614,76 @@ impl Commands {
         let Some(rest) = line.strip_prefix("/permission ") else {
             return Action::Continue;
         };
-        let preset_name = rest.trim();
-        if !ApprovalConfig::PRESET_NAMES.contains(&preset_name) {
-            fb.push(format!(
-                "（未知预设 {preset_name}，可选：{}）",
-                ApprovalConfig::PRESET_NAMES.join(" | ")
-            ));
+        match self.apply_preset(rest.trim()) {
+            Ok(()) => fb.push(format!(
+                "（已切换审批预设 → {}：沙箱允许集与审批策略即时生效；Shift+Tab 继续循环）",
+                rest.trim()
+            )),
+            Err(message) => fb.push(format!("（{message}）")),
+        }
+        Action::Continue
+    }
+
+    /// /feedback <text>：log-only 记录一条反馈事件（与边车 `/feedback` 同语义，
+    /// 不触发模型工作）。
+    fn cmd_feedback(&mut self, line: &str, fb: &mut Feedback) -> Action {
+        let text = line.strip_prefix("/feedback").unwrap_or_default().trim();
+        if text.is_empty() {
+            fb.push("需要反馈内容。用法：/feedback <文本>".to_string());
             return Action::Continue;
         }
-        let mut guard = self
-            .approval_config
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = build_approval_config(preset_name, &self.reviewer_llm, &self.reviewer_model.clone());
-        drop(guard);
-        fb.push(format!("（已切换审批预设 → {preset_name}：沙箱允许集与审批策略即时生效）"));
+        self.runtime
+            .session()
+            .append(onion::session::SessionEvent::FeedbackRecord {
+                text: Some(text.to_string()),
+                category: None,
+            });
+        fb.push("（已记录反馈）".to_string());
+        Action::Continue
+    }
+
+    /// `!<cmd>`：本地直通命令（对齐 Claude Code 的 `!` 语义）。
+    ///
+    /// 只回显结果、不进 transcript、不进模型上下文、不开轮——用户是想跑条命令
+    /// 看输出，不是提问。执行复用 shell 工具同一个 [`OneshotExecutor`]，因此超时
+    /// kill / 输出截断 / spill / OS 沙箱策略与工具侧完全一致；但**不经审批门**：
+    /// 用户自己敲的命令等同于在自己终端里执行。
+    async fn cmd_bang(
+        &mut self,
+        bang: &onion::input_prefix::Bang,
+        fb: &mut Feedback,
+    ) -> Action {
+        let cwd = self.session_cwd.current();
+        let outcome = onion::input_prefix::run_bang(
+            &self.shell_executor,
+            onion::shell_exec::ShellDialect::native(),
+            bang,
+            Some(cwd.as_path()),
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+        match outcome {
+            Ok(outcome) => {
+                fb.push(format!("$ {}", outcome.command));
+                // 反馈区是定高带，长输出只展示尾部若干行（完整内容见 spill 提示）。
+                let lines: Vec<&str> = outcome.output.lines().collect();
+                let shown = lines.len().min(BANG_OUTPUT_MAX_LINES);
+                if lines.len() > shown {
+                    fb.push(format!(
+                        "…（前 {} 行已省略）",
+                        lines.len() - shown
+                    ));
+                }
+                for line in &lines[lines.len() - shown..] {
+                    fb.push((*line).to_string());
+                }
+                if !outcome.is_success() {
+                    fb.push(outcome.status_line());
+                }
+            }
+            Err(error) => fb.push(format!("（命令启动失败：{error}）")),
+        }
         Action::Continue
     }
 
@@ -538,6 +834,7 @@ impl Commands {
         }
         let session = self.runtime.session().clone();
         self.compaction_listener.compact_now(&session).await;
+        fb.push("（已执行压缩：结果见压缩标记）".to_string());
         Action::Continue
     }
 
@@ -674,19 +971,20 @@ impl Commands {
             return Action::Continue;
         }
         self.goal_driver.service_enter();
-        let Some(message) = self.goal_driver.continuation_input() else {
+        let Some(continuation) = self.goal_driver.continuation_input() else {
             self.goal_driver.service_exit();
             fb.push("（无法启动 goal 轮：轮预算耗尽或目标相位非 active）".to_string());
             return Action::Continue;
         };
-        // 进入 inbox 前 CAS 预留 round；失败说明目标被并发变更，放弃本轮。
-        if self.goal_driver.record_round().is_err() {
+        // 进入 inbox 前 CAS 预留 round（attempt 身份 = 烘焙进消息的轮号）；
+        // 失败说明目标被并发变更，放弃本轮。
+        if self.goal_driver.record_round(continuation.round).is_err() {
             self.goal_driver.service_exit();
             fb.push("（目标已被并发变更，放弃启动本轮）".to_string());
             return Action::Continue;
         }
         // followup 进 inbox + 唤醒；kick 分支会以空轮消费。
-        if self.runtime.inbox().followup(message).is_err() {
+        if self.runtime.inbox().followup(continuation.message).is_err() {
             self.goal_driver.service_exit();
             fb.push("（goal 消息入 inbox 失败）".to_string());
             return Action::Continue;
@@ -856,27 +1154,12 @@ impl FeedbackRing {
     }
 }
 
-/// 斜杠命令目录（`dispatch` 分支的展示快照，hints 菜单同源）：命令签名 +
-/// 一句话描述。命令名列全 ASCII，保证两列对齐不受 CJK 宽度影响。
-pub const COMMAND_CATALOG: &[(&str, &str)] = &[
-    ("/new", "新建会话（收尾当前会话）"),
-    ("/resume [id]", "恢复历史会话（无参列出）"),
-    ("/model [id]", "切换模型（无参开选择器）"),
-    ("/provider [model]", "新增供应商/模型（无参开表单）"),
-    ("/agent [id]", "切换 Agent（无参列出可选 id）"),
-    ("/steer <msg>", "运行中引导（下一 step 生效）"),
-    ("/inject <msg>", "注入消息（不唤醒新轮）"),
-    ("/followup <msg>", "排队为下一轮"),
-    ("/compact", "请求上下文压缩"),
-    ("/goal [obj]", "查看 / 创建 / 编辑目标"),
-    ("/plan [msg]", "plan 模式（enter / exit）"),
-    ("/permission [...]", "审批预设管理"),
-    ("/status", "会话状态一览"),
-    ("/approve", "批准当前待决审批"),
-    ("/deny", "拒绝当前待决审批"),
-    ("/answer <id> <val>", "答复 ask_user 问询"),
-    ("/exit", "退出"),
-];
+/// 斜杠命令目录（hints 菜单展示）：直接取内核单一目录 `onion::command`，
+/// 命令名 / 别名 / 用法不在 TUI 侧重复维护。命令名列全 ASCII，保证两列对齐
+/// 不受 CJK 宽度影响。
+pub fn command_catalog() -> Vec<(&'static str, &'static str)> {
+    onion::command::usage_entries().collect()
+}
 
 /// 命令名两列布局的列宽（目录内最长命令名 + 2 空格间距）。
 const HINT_CMD_COL: usize = 20;
@@ -890,8 +1173,8 @@ pub fn command_hints(buffer: &str) -> Vec<Line> {
     if !buffer.starts_with('/') {
         return Vec::new();
     }
-    COMMAND_CATALOG
-        .iter()
+    command_catalog()
+        .into_iter()
         .filter(|(name, _)| name.starts_with(buffer))
         .take(HINT_MAX)
         .map(|(name, desc)| {

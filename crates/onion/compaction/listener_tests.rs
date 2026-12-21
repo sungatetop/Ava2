@@ -78,11 +78,12 @@ fn ctx() -> ListenerCtx {
     }
 }
 
-/// 单条约 1_104 tok 的 user 消息（"x" × 4400 → chars/4 ≈ 1100 + 4 结构开销）。
-/// 取 2 条 shadowed = 2_208 tok ≥ MIN_SHADOWED_TOKENS（2_048），越过事务
-/// 发起下限（下限保护见 `tiny_shadowed_region_skips_transaction`）。
+/// 单条约 2_304 tok 的 user 消息（"x" × 9200 → chars/4 ≈ 2300 + 4 结构开销）。
+/// 取 2 条 shadowed = 4_608 tok ≥ MIN_SHADOWED_TOKENS（4_096），越过事务
+/// 发起下限；单条 2_304 tok < 4_096，供下限保护用例（下限保护见
+/// `tiny_shadowed_region_skips_transaction`）。
 fn big_message(tag: &str) -> AgentMessage {
-    AgentMessage::user(format!("{tag}: {}", "x".repeat(4_400)))
+    AgentMessage::user(format!("{tag}: {}", "x".repeat(9_200)))
 }
 
 fn seed(session: &SessionLog, count: usize) {
@@ -223,7 +224,7 @@ async fn tiny_shadowed_region_skips_transaction() {
     let (listener, tx) = listener(FakeMode::Ok("checkpoint body".to_string()));
     let ctx = ctx();
     // 2 条大消息：select 出 {start:0, count:1}（尾部 1 条留 retain 区），
-    // shadowed ≈ 1_104 tok < 2_048 → 下限保护跳过（若无保护则会发起事务）。
+    // shadowed ≈ 2_304 tok < 4_096 → 下限保护跳过（若无保护则会发起事务）。
     seed(&ctx.session, 2);
     tx.send(()).unwrap();
 
@@ -327,6 +328,33 @@ async fn transaction_failure_degrades_to_enter() {
             "end:Some(\"summarizer unavailable\")".to_string()
         ]
     );
+}
+
+#[tokio::test]
+async fn pressure_failure_skips_retry_until_new_events() {
+    // 失败签名防重：压力触发失败后，投影未变（durable 日志长度相同）的下一次
+    // pre_step 不再重试同一注定失败的事务（每 step 白烧一次摘要 LLM 调用的
+    // 2026-12-20 冒烟回归）；追加新 durable 事件推进长度后解锁重试。
+    let (listener, _tx) = listener(FakeMode::Err("summarizer unavailable".to_string()));
+    let ctx = ctx();
+    seed(&ctx.session, 3);
+
+    listener.pre_step(ctx.clone(), input(1, 1), passthrough_next()).await;
+    let after_first = compaction_kinds(&ctx.session).len();
+    assert_eq!(after_first, 2); // start + end（Summarizer 失败）
+
+    // 投影未变 → 跳过（bracket 不再增长）。
+    listener.pre_step(ctx.clone(), input(1, 2), passthrough_next()).await;
+    assert_eq!(compaction_kinds(&ctx.session).len(), after_first);
+
+    // 新 durable 事件 → 解锁重试（再次失败，bracket 增长一次事务）。
+    ctx.session.append(SessionEvent::UserMessage {
+        turn: 1,
+        step: 2,
+        message: big_message("m-new"),
+    });
+    listener.pre_step(ctx.clone(), input(1, 3), passthrough_next()).await;
+    assert_eq!(compaction_kinds(&ctx.session).len(), after_first + 2);
 }
 
 #[tokio::test]

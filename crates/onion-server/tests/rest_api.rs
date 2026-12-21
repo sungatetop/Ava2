@@ -325,22 +325,26 @@ async fn rest_api_smoke() {
         "request_not_found"
     );
 
-    // ---- 审批回执三值：`approve_for_session` 为合法 decision（未知 request 仍 404）。----
-    let session_decision = authed(
-        &client,
-        &server,
-        reqwest::Method::POST,
-        "/v1/sessions/rest-smoke/approvals/req-nope",
-    )
-    .json(&json!({ "decision": "approve_for_session" }))
-    .send()
-    .await
-    .expect("approve_for_session");
-    assert_eq!(session_decision.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        error_code(&session_decision.json().await.expect("error body")),
-        "request_not_found"
-    );
+    // ---- 审批回执四值：`approve_for_session` / `cancel` 均为合法 decision
+    //      （未知 request 仍 404，说明已过 decision 校验进入待回填查表）。----
+    for decision in ["approve_for_session", "cancel"] {
+        let reply = authed(
+            &client,
+            &server,
+            reqwest::Method::POST,
+            "/v1/sessions/rest-smoke/approvals/req-nope",
+        )
+        .json(&json!({ "decision": decision }))
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("decision {decision}: {error}"));
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND, "decision={decision}");
+        assert_eq!(
+            error_code(&reply.json().await.expect("error body")),
+            "request_not_found",
+            "decision={decision}"
+        );
+    }
 
     // ---- 删除会话。----
     let deleted = authed(&client, &server, reqwest::Method::DELETE, "/v1/sessions/rest-smoke")

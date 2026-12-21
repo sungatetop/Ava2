@@ -193,6 +193,47 @@ fn parse_server_stdio_and_http() {
 }
 
 #[test]
+fn to_value_roundtrips_with_parse_server() {
+    let stdio = serde_json::json!({
+        "transport": "stdio",
+        "serverName": "mem",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-memory"],
+        "env": {"KEY": "v"},
+        "cwd": "/tmp",
+        "toolCallTimeoutMs": 1234
+    });
+    let parsed = super::parse_server(&stdio).unwrap();
+    // `to_value` 是 `parse_server` 的逆运算：往返后语义等价。
+    assert_eq!(parsed.to_value(), stdio);
+
+    let http = serde_json::json!({
+        "transport": "streamable-http",
+        "serverName": "remote",
+        "url": "https://example.com/mcp",
+        "headers": {"Authorization": "Bearer x"},
+        "toolCallTimeoutMs": 4321
+    });
+    let parsed = super::parse_server(&http).unwrap();
+    assert_eq!(parsed.to_value(), http);
+
+    // 空字段省略：落盘内容与手写配置同形（不写 `"args": []` 之类噪声）。
+    let minimal = McpServerConfig::Stdio {
+        server_name: "min".to_string(),
+        command: "cmd".to_string(),
+        args: Vec::new(),
+        env: std::collections::HashMap::new(),
+        cwd: None,
+        tool_call_timeout_ms: 60_000,
+    };
+    let value = minimal.to_value();
+    assert!(value.get("args").is_none(), "value: {value}");
+    assert!(value.get("env").is_none(), "value: {value}");
+    assert!(value.get("cwd").is_none(), "value: {value}");
+    assert_eq!(super::parse_server(&value).unwrap().to_value(), value);
+}
+
+#[test]
 fn resolve_credentials_expands_stdio_and_http_fields() {
     let root = temp_dir("template");
     let store = store_with(&root, &[("MEM_KEY", "sk-secret"), ("TOKEN", "tok-1234567890")]);

@@ -58,14 +58,14 @@ pub const CREATOR_SYSTEM_PROMPT: &str = "你处于创造模式（creator，由 {
 一个 ava2 App = 一个目录（manifest.json + ESM 入口），可按需组合贡献 UI 页（contributes.apps）、技能（skills）、\
 MCP server（mcpServers）与 hooks（Claude Code 兼容）中的任意几类。\n\n\
 工作流程：\n\
-1. 技能列表里有 develop-ava2-app 时，先用 skill 工具加载它再动手；否则定位 ava2 仓库（从会话工作目录向上找 \
+1. 技能列表里有 app-development 时，先用 skill 工具加载它再动手；否则定位 ava2 仓库（从会话工作目录向上找 \
 contracts/app-contract.json），直接读契约（contracts/app-contract.json）、类型（src/host/types.ts）与参考实现（apps/ 下按组合类型选读）。\n\
 2. 新 App 源码写在 ava2 仓库 apps/<id>/ 下：目录名与 manifest.id 一致（kebab-case）；优先裸 ESM 形态\
 （manifest.json + app.js，react 由宿主 import map 供给）；改过已发布 App 的代码要 bump version。\n\
 3. 交付前在 ava2 仓库根目录运行 node scripts/check-app-contract.mjs，0 error 才允许安装。\n\
 4. 用 pwsh 调安装 REST：端口读环境变量 ONION_SERVER_PORT（缺省 9800），\
 POST http://127.0.0.1:<端口>/v1/apps/install，body {\"path\":\"<App 目录绝对路径>\",\"overwrite\":true}，\
-必须 UTF-8 无 BOM 编码；装完提示用户在 http://localhost:1420/ 查看。\n\
+必须 UTF-8 无 BOM 编码；装完提示用户打开 App 管理（我的应用）并点「刷新」，即可看到并打开新装的 App。\n\
 5. 校验/安装报错要原样转述并修复重试，禁止虚构安装结果；样式一律用 var(--ava-*) / var(--cc-*) 令牌，\
 禁止硬编码色值与字号。";
 
@@ -148,6 +148,26 @@ impl AgentCatalog {
     }
 }
 
+/// 工具面收窄：`allowed`（白名单，None = 不收窄）取交集，`denied`（黑名单）移除。
+///
+/// 语义约束（对齐 Claude Code 的 `--allowed-tools` / `--disallowed-tools`）：
+/// **只减不增**——白名单不会凭空放行 Agent 预设面外的工具，黑名单对装配期动态
+/// 并入的工具名（如 MCP 桥接）同样生效。`denied` 优先于 `allowed`。
+pub fn narrow_tools(
+    tools: Vec<String>,
+    allowed: Option<&[String]>,
+    denied: &[String],
+) -> Vec<String> {
+    let mut tools = tools;
+    if let Some(allowed) = allowed {
+        tools.retain(|name| allowed.iter().any(|item| item == name));
+    }
+    if !denied.is_empty() {
+        tools.retain(|name| !denied.iter().any(|item| item == name));
+    }
+    tools
+}
+
 /// coding 预设工具名列表（编码场景，含 terminal_*）。
 pub fn coding_tools() -> Vec<String> {
     vec![
@@ -163,11 +183,13 @@ pub fn coding_tools() -> Vec<String> {
         "glob".into(),
         "grep".into(),
         "bash".into(),
+        "bash_persistent".into(),
         "pwsh".into(),
         "job_list".into(),
         "job_output".into(),
         "job_kill".into(),
         "workflow".into(),
+        "ptc".into(),
         "todo_write".into(),
         "SaveMemory".into(),
         "UpdateMemory".into(),
@@ -200,6 +222,7 @@ pub fn coding_tools() -> Vec<String> {
         "terminal_list".into(),
         "schedule_create".into(),
         "schedule_list".into(),
+        "schedule_view".into(),
         "schedule_update".into(),
         "schedule_delete".into(),
         "list_mcp_resources".into(),
@@ -247,6 +270,7 @@ pub fn work_tools() -> Vec<String> {
         "job_output".into(),
         "job_kill".into(),
         "workflow".into(),
+        "ptc".into(),
         "todo_write".into(),
         "SaveMemory".into(),
         "UpdateMemory".into(),
@@ -292,6 +316,7 @@ pub fn work_tools() -> Vec<String> {
         "ralph".into(),
         "schedule_create".into(),
         "schedule_list".into(),
+        "schedule_view".into(),
         "schedule_update".into(),
         "schedule_delete".into(),
     ]

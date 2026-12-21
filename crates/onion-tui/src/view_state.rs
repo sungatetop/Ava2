@@ -2,7 +2,7 @@
 //!
 //! 全部是**视图级**状态：只影响投影渲染，不回写 durable 日志、不进模型上下文。
 //!
-//! - `Ctrl+R`：推理（thinking）显隐切换；
+//! - `Ctrl+T`：推理（thinking）显隐切换；
 //! - `Ctrl+E`：工具卡片统一展开/折叠；
 //! - `Ctrl+L`：强制重绘（组件树重建 + repaint，由主循环无条件 redraw 兑现）；
 //! - `Ctrl+U`：transcript 视图级清空（durable 日志不动）。
@@ -20,7 +20,7 @@ pub struct ViewState {
 }
 
 impl ViewState {
-    /// `Ctrl+R`：推理显隐切换，返回切换后的可见性。
+    /// `Ctrl+T`：推理显隐切换，返回切换后的可见性。
     pub fn toggle_thinking(&mut self) -> bool {
         self.show_thinking = !self.show_thinking;
         self.show_thinking

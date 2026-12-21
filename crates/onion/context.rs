@@ -13,6 +13,8 @@ pub struct RequestDraft {
     pub tools: Vec<ToolDefinition>,
     pub max_tokens: u32,
     pub temperature: Option<f32>,
+    /// 结构化输出约束（OpenAI `response_format` 原样透传；None = 自由文本）。
+    pub response_format: Option<serde_json::Value>,
     pub starts_request_series: bool,
 }
 
@@ -75,6 +77,7 @@ impl Context {
         temperature: Option<f32>,
         pending: Vec<AgentMessage>,
         starts_request_series: bool,
+        response_format: Option<serde_json::Value>,
     ) -> RequestDraft {
         let mut messages = self.messages.clone();
         messages.extend(pending);
@@ -85,6 +88,7 @@ impl Context {
             tools: self.tools.clone(),
             max_tokens,
             temperature,
+            response_format,
             starts_request_series,
         }
     }

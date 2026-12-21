@@ -41,6 +41,14 @@ fn config_and_credentials_live_under_root() {
 }
 
 #[test]
+fn history_file_lives_under_root() {
+    assert_eq!(
+        history_file(Path::new("/root")),
+        PathBuf::from("/root/history.jsonl")
+    );
+}
+
+#[test]
 fn job_log_file_spills_under_logs() {
     assert_eq!(
         job_log_file(Path::new("/root"), "job-1"),

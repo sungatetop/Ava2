@@ -188,6 +188,12 @@ impl ToolPort for JobOutputTool {
                 .unwrap_or(30_000);
             if wait {
                 // `wait`：前台等待任务终态（轮询注册表），逾限返回当前尾窗。
+                //
+                // 先登记 waiter 再轮询：settle 时读到计数才会把事件标为
+                // `awaited`，从而抑制重复的完成通知（终态已随本工具结果交付）。
+                // 守卫在函数返回时自动注销——若本次等待逾限而任务仍在跑，
+                // 之后真正的结算照常发通知（模型此时确实还没拿到结果）。
+                let _waiter = registry.begin_wait(job_id);
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
                 loop {
                     if registry.get(job_id).map(|v| !v.status.is_running()).unwrap_or(true) {
@@ -202,12 +208,23 @@ impl ToolPort for JobOutputTool {
             let Some(view) = registry.get(job_id) else {
                 return Err(format!("job not found: {job_id}"));
             };
-            let output = registry.read_output(job_id, 200).unwrap_or_default();
+            let (output, gap_before) = registry
+                .read_output_with_gap(job_id, 200)
+                .unwrap_or_default();
             let header = format!("{} · {}", job_id, status_text(&view.status));
-            let text = if output.is_empty() {
-                format!("{header} · (no output)")
+            // 缺口标记：内存环已丢弃的行数（完整日志在 spill 路径）。
+            let gap = if gap_before > 0 {
+                format!(
+                    "\n[gapBefore: {gap_before} earlier lines dropped from the in-memory ring; \
+                     full log at <data_home>/logs/jobs/{job_id}.log]"
+                )
             } else {
-                format!("{header}\n{output}")
+                String::new()
+            };
+            let text = if output.is_empty() {
+                format!("{header} · (no output){gap}")
+            } else {
+                format!("{header}{gap}\n{output}")
             };
             Ok(vec![ContentBlock::Text { text }])
         })

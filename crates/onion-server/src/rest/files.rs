@@ -80,20 +80,27 @@ fn is_office_binary(mime: &str) -> bool {
     mime.starts_with("application/vnd.openxmlformats-officedocument")
 }
 
-/// 读取工作区文件（`?session=` 时用该会话权限根，否则兜底工作目录）。
-pub(crate) async fn read(
-    State(state): State<RouterState>,
-    Query(query): Query<HashMap<String, String>>,
-) -> Result<Response, ApiError> {
-    let raw = query
-        .get("path")
-        .ok_or_else(|| ApiError::bad_request("path_required", "query parameter `path` is required"))?
-        .clone();
-    let root = match query.get("session") {
-        Some(id) => crate::rest::require_session(&state, id).await?.root.clone(),
+/// 读取到的文件载荷（RPC `fs/read` 与 REST 预览共用）。
+pub(crate) struct FilePayload {
+    /// `canonicalize` 后的绝对路径。
+    pub path: String,
+    /// 预览内容类型。
+    pub mime: &'static str,
+    /// 原始字节。
+    pub bytes: Vec<u8>,
+}
+
+/// 读取工作区文件（校验根 / 常规文件 / 大小上限）；`session` 时用该会话权限根。
+pub(crate) async fn load(
+    state: &RouterState,
+    raw: &str,
+    session: Option<&str>,
+) -> Result<FilePayload, ApiError> {
+    let root = match session {
+        Some(id) => crate::rest::require_session(state, id).await?.root.clone(),
         None => state.registry.workspace_root().clone(),
     };
-    let target = resolve_workspace_file(&root, &raw)?;
+    let target = resolve_workspace_file(&root, raw)?;
     let metadata = tokio::fs::metadata(&target)
         .await
         .map_err(|_| ApiError::not_found("file_not_found", format!("file `{raw}` not found")))?;
@@ -112,11 +119,27 @@ pub(crate) async fn read(
     let bytes = tokio::fs::read(&target)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
-    let mime = content_type(&target);
-    let body = if mime.starts_with("image/") || is_office_binary(mime) {
-        Body::from(bytes)
+    Ok(FilePayload {
+        path: target.to_string_lossy().into_owned(),
+        mime: content_type(&target),
+        bytes,
+    })
+}
+
+/// 读取工作区文件（`?session=` 时用该会话权限根，否则兜底工作目录）。
+pub(crate) async fn read(
+    State(state): State<RouterState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let raw = query
+        .get("path")
+        .ok_or_else(|| ApiError::bad_request("path_required", "query parameter `path` is required"))?
+        .clone();
+    let payload = load(&state, &raw, query.get("session").map(String::as_str)).await?;
+    let body = if payload.mime.starts_with("image/") || is_office_binary(payload.mime) {
+        Body::from(payload.bytes)
     } else {
-        match String::from_utf8(bytes) {
+        match String::from_utf8(payload.bytes) {
             Ok(text) => Body::from(text),
             Err(_) => {
                 return Err(ApiError::unsupported_media_type(
@@ -128,7 +151,7 @@ pub(crate) async fn read(
     };
     let mut response = (StatusCode::OK, body).into_response();
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(payload.mime));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,

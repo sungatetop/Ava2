@@ -270,16 +270,19 @@ pub(crate) fn bundled_apps_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// 首次启动种子安装：把内置默认 App 复制进 App 仓库并登记。
+/// 种子安装：把内置默认 App 复制进 App 仓库并登记（首次播种 + 升级补装）。
 ///
-/// 仅在登记表（`state.json`）不存在时执行一次——用户之后的卸载 / 启停选择优先，
-/// 升级发布不覆盖既有登记。内置目录里的非 App 子目录（无 manifest）自动跳过。
+/// - 登记表（`state.json`）不存在：全新安装，逐个复制登记（enabled=true）；
+/// - 登记表已存在（升级后重启）：只补装登记表中**没有**的内置 App（随宿主
+///   升级新增的默认 App，如 app-devkit）；已登记条目一律不动——用户的安装 /
+///   卸载 / 启停现状优先（见 ADR-003）。内置目录里的非 App 子目录（无 manifest）
+///   自动跳过。
 pub(crate) fn seed_default_apps(apps_dir: &Path, bundled: Option<&Path>) -> Result<(), ApiError> {
     let Some(bundled) = bundled else { return Ok(()) };
-    if !bundled.is_dir() || state_path(apps_dir).exists() {
+    if !bundled.is_dir() {
         return Ok(());
     }
-    let mut state = InstallState::default();
+    let mut state = read_state(apps_dir);
     let mut seeded = false;
     let entries = fs::read_dir(bundled)
         .map_err(|e| ApiError::internal(format!("读取内置 App 目录失败: {e}")))?
@@ -300,6 +303,11 @@ pub(crate) fn seed_default_apps(apps_dir: &Path, bundled: Option<&Path>) -> Resu
                 continue;
             }
         };
+        // 已登记条目一律不动：已安装 / 停用 / 卸载（enabled=false 或目录已删）
+        // 都属用户选择，种子只补装登记表中完全没有的内置 App。
+        if state.apps.contains_key(&id) {
+            continue;
+        }
         copy_tree(&dir, &apps_dir.join(&id))
             .map_err(|e| ApiError::internal(format!("复制内置 App `{id}` 失败: {e}")))?;
         state
@@ -333,11 +341,16 @@ fn scan(apps_dir: &Path) -> Vec<AppEntry> {
 
 /// `GET /v1/apps`：已安装 App 清单（含清单内容与启停态）。
 pub(crate) async fn list(State(state): State<RouterState>) -> Result<Json<AppsResponse>, ApiError> {
+    Ok(Json(list_installed(&state).await?))
+}
+
+/// 已安装 App 清单（REST 与 RPC 面共用）。
+pub(crate) async fn list_installed(state: &RouterState) -> Result<AppsResponse, ApiError> {
     let apps_dir = (*state.apps_dir).clone();
     let apps = tokio::task::spawn_blocking(move || scan(&apps_dir))
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(Json(AppsResponse { apps }))
+    Ok(AppsResponse { apps })
 }
 
 /// `GET /v1/apps/{id}`：单条 App 的清单。
@@ -404,18 +417,25 @@ pub(crate) async fn install(
     State(state): State<RouterState>,
     Json(body): Json<InstallRequest>,
 ) -> Result<Json<AppEntry>, ApiError> {
-    if body.path.trim().is_empty() {
+    Ok(Json(install_from_dir(&state, &body.path, body.overwrite).await?))
+}
+
+/// 从本地目录安装（REST 与 RPC 面共用）。
+pub(crate) async fn install_from_dir(
+    state: &RouterState,
+    path: &str,
+    overwrite: bool,
+) -> Result<AppEntry, ApiError> {
+    if path.trim().is_empty() {
         return Err(ApiError::bad_request("app_path_required", "path 必填"));
     }
     let apps_dir = (*state.apps_dir).clone();
-    let source = PathBuf::from(body.path.trim());
-    let overwrite = body.overwrite;
-    let installed = tokio::task::spawn_blocking(move || {
+    let source = PathBuf::from(path.trim());
+    tokio::task::spawn_blocking(move || {
         install_from_source(&source, &apps_dir, overwrite)
     })
     .await
-    .map_err(|e| ApiError::internal(e.to_string()))??;
-    Ok(Json(installed))
+    .map_err(|e| ApiError::internal(e.to_string()))?
 }
 
 /// `DELETE /v1/apps/{id}`：卸载（移除目录与登记项）。
@@ -423,8 +443,15 @@ pub(crate) async fn uninstall(
     State(state): State<RouterState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    validate_id(&id)?;
+    uninstall_app(&state, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 卸载（REST 与 RPC 面共用）：移除目录与登记项。
+pub(crate) async fn uninstall_app(state: &RouterState, id: &str) -> Result<(), ApiError> {
+    validate_id(id)?;
     let apps_dir = (*state.apps_dir).clone();
+    let id = id.to_string();
     tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
         let target = apps_dir.join(&id);
         if target.exists() {
@@ -438,8 +465,7 @@ pub(crate) async fn uninstall(
         Ok(())
     })
     .await
-    .map_err(|e| ApiError::internal(e.to_string()))??;
-    Ok(StatusCode::NO_CONTENT)
+    .map_err(|e| ApiError::internal(e.to_string()))?
 }
 
 /// `PUT /v1/apps/{id}/enabled`：启停（宿主据此决定是否装配）。
@@ -448,9 +474,19 @@ pub(crate) async fn set_enabled(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<EnabledRequest>,
 ) -> Result<StatusCode, ApiError> {
-    validate_id(&id)?;
+    set_app_enabled(&state, &id, body.enabled).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 启停（REST 与 RPC 面共用）：持久化到登记表。
+pub(crate) async fn set_app_enabled(
+    state: &RouterState,
+    id: &str,
+    enabled: bool,
+) -> Result<(), ApiError> {
+    validate_id(id)?;
     let apps_dir = (*state.apps_dir).clone();
-    let enabled = body.enabled;
+    let id = id.to_string();
     tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
         let mut state = read_state(&apps_dir);
         let entry = state
@@ -461,8 +497,7 @@ pub(crate) async fn set_enabled(
         write_state(&apps_dir, &state)
     })
     .await
-    .map_err(|e| ApiError::internal(e.to_string()))??;
-    Ok(StatusCode::NO_CONTENT)
+    .map_err(|e| ApiError::internal(e.to_string()))?
 }
 
 /// App 静态产物的 MIME（未知类型按二进制直出，浏览器侧不做嗅探）。

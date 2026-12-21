@@ -1,4 +1,4 @@
-//! 会话历史查询 5 工具：
+﻿//! 会话历史查询 5 工具：
 //! `session_search` / `session_event_search` / `session_trace` /
 //! `session_event_trace` / `session_event_read`。
 //!
@@ -59,10 +59,7 @@ impl SessionQueryTool {
     }
 
     fn caller(&self) -> Option<CallerContext> {
-        self.session.get().map(|session| CallerContext {
-            id: session.session_id().to_string(),
-            recorded_events: session.snapshot().len() as u64,
-        })
+        self.session.get().map(|session| caller_context(session))
     }
 
     /// 生成 5 个独立工具句柄（共享同一接线槽）。
@@ -89,12 +86,38 @@ impl SessionQueryTool {
     }
 }
 
-/// 调用方上下文：会话 id + counts（用于「排除调用会话」与「停在调用步骤之前」）。
+/// 调用方上下文：会话 id + counts（用于「排除调用会话」与「停在调用步骤之前」）
+/// + 当前会话的**内存快照**（live 源）。
+///
+/// 双源口径：磁盘 JSONL 是持久化权威，内存投影是 live 权威。二者在正常路径下
+/// 一致（append 同步 fsync），但磁盘写失败 / 撕裂尾截断期间内存可能领先——
+/// 查询当前会话时以内存快照补齐磁盘缺失的尾部事件，避免「刚发生的事查不到」。
 struct CallerContext {
     id: String,
     /// 调用时已记录的事件数（`session_event_search` 对当前会话以此作为
     /// seq 上界：`lastStepStartSeq - 1`）。
     recorded_events: u64,
+    /// 当前会话内存快照（live 源；seq 按 1-based 下标对齐磁盘行序）。
+    live: Vec<EventRecord>,
+}
+
+/// 从会话日志构造调用方上下文（含 live 内存快照）。
+fn caller_context(session: &SessionLog) -> CallerContext {
+    let events = session.snapshot();
+    let live = events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| EventRecord {
+            seq: (index + 1) as u64,
+            ts: 0,
+            event: event.clone(),
+        })
+        .collect();
+    CallerContext {
+        id: session.session_id().to_string(),
+        recorded_events: events.len() as u64,
+        live,
+    }
 }
 
 /// 进程 cwd 作为工作区根（onion 会话按 cwd 隔离；查询同源）。
@@ -135,12 +158,42 @@ fn target_id(call: &ToolCall, caller: &CallerContext) -> String {
 }
 
 /// 加载指定会话的事件（定位 `<dir>/<encoded-id>/session.vN.jsonl`）。
-fn load_session(dir: &Path, session_id: &str) -> Result<Vec<EventRecord>, String> {
-    load_session_at(
+///
+/// 双源合并：磁盘 JSONL 是持久化权威，调用方内存快照是 live 权威。目标为
+/// **当前会话**时，以内存快照补齐磁盘缺失的尾部事件（磁盘写失败 / 撕裂尾
+/// 截断窗口内内存领先），避免「刚发生的事查不到」；磁盘多出的事件（内存
+/// 尚未回放）同样保留。非当前会话只用磁盘。
+fn load_session(
+    dir: &Path,
+    caller: &CallerContext,
+    session_id: &str,
+) -> Result<Vec<EventRecord>, String> {
+    let disk = load_session_at(
         dir,
         &crate::paths::subagent_logs_dir(&crate::paths::data_home()),
         session_id,
-    )
+    );
+    if session_id != caller.id {
+        return disk;
+    }
+    match disk {
+        Ok(records) => Ok(merge_live_tail(records, &caller.live)),
+        // 磁盘完全不可读（如尚未落盘）时，当前会话仍可用内存快照作答。
+        Err(_) if !caller.live.is_empty() => Ok(caller.live.clone()),
+        Err(error) => Err(error),
+    }
+}
+
+/// 合并磁盘记录与内存快照：按 seq 对齐，内存补齐磁盘缺失的尾部。
+///
+/// 内存快照的 `ts` 为 0（内存不记时间戳），因此**只补磁盘没有的 seq**，
+/// 已有 seq 一律以磁盘为准（磁盘带真实 ts）。
+fn merge_live_tail(mut disk: Vec<EventRecord>, live: &[EventRecord]) -> Vec<EventRecord> {
+    let disk_len = disk.len() as u64;
+    for record in live.iter().filter(|record| record.seq > disk_len) {
+        disk.push(record.clone());
+    }
+    disk
 }
 
 /// 同 [`load_session`]，但子代理日志根显式传入（装配读面共用、测试可注入）。
@@ -509,7 +562,7 @@ fn execute_event_search(
     cursor: Option<&SearchCursor>,
 ) -> Result<String, String> {
     let session_id = target_id(call, caller);
-    let records = load_session(dir, &session_id)?;
+    let records = load_session(dir, caller, &session_id)?;
     // 会话级 created_at 过滤（与 `session_search` 同语义；越界即无命中）。
     let zero = format!("Session {session_id} — event search results (0):");
     if !created_at_in_range(session_created_at(&records), filter) {
@@ -562,7 +615,7 @@ fn execute_event_search(
 /// `session_trace`：会话概览 + lineage（fork 血缘经 `ForkSeed` 播种标记呈现）。
 fn execute_session_trace(dir: &Path, caller: &CallerContext, call: &ToolCall) -> Result<String, String> {
     let session_id = target_id(call, caller);
-    let records = load_session(dir, &session_id)?;
+    let records = load_session(dir, caller, &session_id)?;
     let created_at = session_created_at(&records);
     let mut lines = vec![
         format!("Session {session_id}"),
@@ -627,7 +680,7 @@ fn descendant_lines(dir: &Path, session_id: &str) -> Vec<String> {
 fn execute_event_trace(dir: &Path, caller: &CallerContext, call: &ToolCall) -> Result<String, String> {
     let session_id = target_id(call, caller);
     let seq = u64_arg(call, "seq")?.ok_or_else(|| "session_event_trace: missing 'seq'".to_string())?;
-    let records = load_session(dir, &session_id)?;
+    let records = load_session(dir, caller, &session_id)?;
     let target = records
         .iter()
         .find(|r| r.seq == seq)
@@ -650,7 +703,7 @@ fn execute_event_read(dir: &Path, caller: &CallerContext, call: &ToolCall) -> Re
     let seq = u64_arg(call, "seq")?.ok_or_else(|| "session_event_read: missing 'seq'".to_string())?;
     let before = u64_arg(call, "before")?.unwrap_or(0);
     let after = u64_arg(call, "after")?.unwrap_or(0);
-    let records = load_session(dir, &session_id)?;
+    let records = load_session(dir, caller, &session_id)?;
     let target = records
         .iter()
         .find(|r| r.seq == seq)
@@ -743,10 +796,7 @@ impl ToolPort for SearchTool {
         let max_results = self.max_results;
         let event_scoped = self.event_scoped;
         let name = self.name.to_string();
-        let caller = self.session.get().map(|session| CallerContext {
-            id: session.session_id().to_string(),
-            recorded_events: session.snapshot().len() as u64,
-        });
+        let caller = self.session.get().map(|session| caller_context(session));
         Box::pin(async move {
             let caller = caller.ok_or_else(|| format!("{name} requires an owning agent session"))?;
             let query = str_arg(&call, "query").ok_or_else(|| format!("{name}: missing 'query'"))?;
@@ -849,10 +899,7 @@ impl ToolPort for ReadTool {
 
     fn execute(&self, call: ToolCall, _cancel: CancellationToken) -> BoxFuture<Result<Vec<ContentBlock>, String>> {
         let name = self.name.to_string();
-        let caller = self.session.get().map(|session| CallerContext {
-            id: session.session_id().to_string(),
-            recorded_events: session.snapshot().len() as u64,
-        });
+        let caller = self.session.get().map(|session| caller_context(session));
         let kind = match self.kind {
             ReadKind::Trace => 0,
             ReadKind::EventTrace => 1,

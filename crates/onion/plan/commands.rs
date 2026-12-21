@@ -9,7 +9,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::service::{SetResult, PlanMode};
+use super::service::PlanMode;
 use super::store::{append_plan_run_done, append_plan_wanted};
 
 /// `/plan` 命令解析结果。
@@ -60,22 +60,18 @@ pub fn run_plan_command(
 }
 
 /// 应用 plan 模式切换（busy 挂 pending / 空闲立即生效）+ 持久化 wanted。
+///
+/// 不打印：切换结果经 durable `plan/mode` 事件回显（CLI 由 `EchoObserver`
+/// 走 stderr，TUI / 边车由各自渲染层消费），内核库不写 stdout。
 fn apply_switch(plan_mode: &PlanMode, busy: &AtomicBool, active: bool) {
     persist_wanted(plan_mode, active);
     if busy.load(Ordering::SeqCst) {
-        match plan_mode.set(active) {
-            SetResult::Queued => {
-                println!("（已在轮内切换 plan 模式，将在下一 step 边界生效）");
-            }
-            SetResult::Noop => println!("（plan 模式未变化）"),
-            SetResult::Committed => unreachable!("busy 时 set 应返回 Queued"),
-        }
+        // busy：挂 pending，由 step 边界 flush 生效。
+        plan_mode.set(active);
     } else if active {
         plan_mode.enter();
-        println!("（已进入 plan 模式：产出计划后用 exit_plan_mode 提交审批）");
     } else {
         plan_mode.exit();
-        println!("（已退出 plan 模式）");
     }
 }
 

@@ -161,7 +161,7 @@ fn streaming_pending_then_settled_tool_card() {
 
 #[test]
 fn default_view_collapses_tool_output_and_thinking() {
-    // §7.3 默认态：推理隐藏、工具输出折叠——投影仍在（Ctrl+R/Ctrl+E 可切回），
+    // §7.3 默认态：推理隐藏、工具输出折叠——投影仍在（Ctrl+T/Ctrl+E 可切回），
     // durable 不动。标题行与正文（assistant 文本）不受影响。
     let events = vec![
         SessionEvent::AssistantMessage {

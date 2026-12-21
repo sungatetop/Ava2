@@ -52,8 +52,12 @@ fn test_config() -> Config {
         workspace_enabled: false,
         workspace_max_bytes: 65_536,
         approval_preset: "workspace-write".to_string(),
+        approval_policy: None,
+        extra_writable_dirs: Vec::new(),
         allow_parallel_in_progress: false,
         web_search_base_url: String::new(),
+        web_search_provider: "anthropic".to_string(),
+        web_search_api_key: String::new(),
         web_search_model: String::new(),
         web_search_max_results: 8,
         web_search_max_queries: 4,
@@ -70,6 +74,12 @@ fn test_config() -> Config {
         subagent_model_selection: None,
         agent_team: None,
         a2a_token: None,
+        prompt_cache_key: true,
+        time_context: false,
+        output_schema: None,
+        allowed_tools: None,
+        disallowed_tools: Vec::new(),
+        append_system_prompt: None,
     }
 }
 

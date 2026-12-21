@@ -58,6 +58,7 @@ async fn generate(handle: &Arc<SessionHandle>) {
         tools: Vec::new(),
         max_tokens: MAX_TOKENS,
         temperature: Some(0.2),
+        response_format: None,
         starts_request_series: true,
     };
     let mut stream = handle.llm.stream(&draft, CancellationToken::new()).await;

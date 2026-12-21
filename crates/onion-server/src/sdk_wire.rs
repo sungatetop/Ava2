@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Mutex};
 
-use crate::session::{spawn_turn, ServerSession, SessionRegistry};
+use crate::session::{ServerSession, SessionRegistry};
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -213,14 +213,9 @@ async fn enqueue_prompt(state: &SdkState, params: &Value) -> Result<String, Stri
     };
     let text = content_blocks_text(params)?;
     let session = session_for(state, session_id).await?;
-    session.handle.gate.enqueue();
-    session
-        .handle
-        .runtime
-        .inbox()
-        .followup(AgentMessage::user(text))
-        .map_err(|error| format!("inbox 投递失败: {error}"))?;
-    spawn_turn(&session.handle);
+    // 入队与起轮次共用 REST / RPC 的同一份实现。
+    crate::rpc_ops::sessions::enqueue_user_message(&session, AgentMessage::user(text))
+        .map_err(|error| error.into_parts().2)?;
     let message_id = format!(
         "msg-{}-{}",
         onion::session::epoch_millis(),

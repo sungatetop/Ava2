@@ -46,6 +46,14 @@ export const chatappCss = `
   min-height: 0;
 }
 
+/* 键盘焦点可见性：鼠标点击不描边（:focus-visible 仅键盘导航触发），
+   描边色用业务主色 token，亮暗主题自动跟随 */
+.cc-root :focus-visible {
+  outline: 1.5px solid var(--cc-blue);
+  outline-offset: 1px;
+  border-radius: 3px;
+}
+
 [data-theme="dark"] .cc-root,
 [data-theme="dark"] .cc-pop {
   /* 仅覆盖 App 专有色彩；语义令牌由宿主 --ava-* 随主题自动切换 */
@@ -560,16 +568,17 @@ export const chatappCss = `
   }
 }
 
-/* ── 轮次过程区：33px 头 + 半像素下边线，默认折叠 ── */
+/* ── 轮次过程区：33px 折叠头（内容自适应宽，dsh webui 同款短行不贯穿消息区），默认折叠 ── */
 .cc-process-head {
   display: flex;
   align-items: center;
   gap: var(--ava-space-2, 8px);
-  width: 100%;
+  width: fit-content;
   height: 33px;
-  padding: 0;
+  padding: 0 8px;
+  margin-left: -8px;
   border: none;
-  border-bottom: 0.5px solid var(--cc-l2);
+  border-radius: 8px;
   background: transparent;
   color: var(--cc-t3);
   font: inherit;
@@ -579,8 +588,9 @@ export const chatappCss = `
   cursor: pointer;
 }
 
-.cc-process-head:hover {
+.cc-process-head:hover:not(:disabled) {
   color: var(--cc-t2);
+  background: var(--cc-hover);
 }
 
 .cc-chevron {
@@ -608,6 +618,12 @@ export const chatappCss = `
   flex-direction: column;
   gap: var(--ava-space-0, 2px);
   padding: var(--ava-space-2, 8px) 0 0;
+}
+
+/* 流式预览：折叠头下的当前活动行（运行中的工具 / 末段思考摘要）。
+   与展开体同一缩进口径，轮次结束后自动消失，不留视觉残留。 */
+.cc-process-live {
+  padding-top: var(--ava-space-1, 4px);
 }
 
 /* ── 思考行：24px 行高，tertiary → hover secondary ── */
@@ -696,7 +712,13 @@ export const chatappCss = `
   flex-direction: column;
 }
 
+/* 行标题（工具名 / 思考）：不参与 flex 收缩、不换行。
+ * 对齐 dsh DisclosureRow 的 title 规则（flex: none）——摘要（flex:1 1 auto +
+ * min-width:0）承担全部收缩，标题保持单行；否则长摘要会把中文标题逐字断行
+ * 成竖排（「思\n考」），且撑破 24px 行高。 */
 .cc-tool-name {
+  flex: none;
+  white-space: nowrap;
   color: var(--cc-t2);
   font-size: 13px;
   font-variant-numeric: tabular-nums;
@@ -900,21 +922,26 @@ export const chatappCss = `
   font-weight: 600;
 }
 
-/* 代码块：代码底色 + radius 16 + sticky 语言条 */
+/* 代码块：代码底色 + radius 16 + 语言条。
+   --cc-code-bg 与页面底几乎同色（亮色 #f9fafb / 白底，深色 #1b1b1c / 深底），
+   只靠底色划不出块边界，必须补一圈描边，否则代码块看起来像悬空的空白区域。 */
 .cc-code {
   margin: var(--ava-space-4, 16px) 0;
   overflow: hidden;
+  border: 0.5px solid var(--cc-l3);
   border-radius: var(--ava-radius-lg, 16px);
   background: var(--cc-code-bg);
 }
 
+/* 语言条：语言标识降级为 tertiary（弱于代码正文），右侧「复制」保持可点。
+   分隔线用 l2（10% 黑）——l1 只有 4%，与底色叠加后基本不可见。 */
 .cc-code-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 9px 14px;
-  border-bottom: 0.5px solid var(--cc-l1);
-  color: var(--cc-t1);
+  border-bottom: 0.5px solid var(--cc-l2);
+  color: var(--cc-t3);
   font-family: var(--cc-mono);
   font-size: 11px;
   line-height: 18px;
@@ -2538,6 +2565,31 @@ export const chatappCss = `
 
 .cc-notice.is-error {
   color: var(--cc-danger);
+}
+
+/* 后台任务完成通知（宿主注入，非用户触发）：终端图标 + 左侧细线区块，
+   与上方同构的普通回执在视觉上区分开。 */
+.cc-notice.is-task {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--ava-space-2, 8px);
+  padding: var(--ava-space-2, 8px) var(--ava-space-3, 10px);
+  border-radius: var(--ava-radius-sm, 10px);
+  background: color-mix(in srgb, var(--cc-t1) 4%, transparent);
+  color: var(--cc-t2);
+}
+
+.cc-notice-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  color: var(--cc-t3);
+}
+
+.cc-notice-body {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 /* ── 命令条目：右对齐回显气泡 + 结果行 ── */

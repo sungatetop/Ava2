@@ -490,7 +490,8 @@ impl SubagentRuntime {
         let llm: Arc<dyn crate::llm::LlmPort> = match options.route {
             Some(target) => Arc::new(
                 crate::llm::OpenAiSseLlm::new(target.base_url.clone(), target.api_key.clone())
-                    .with_target(Arc::new(crate::model_target::ModelTargetRef::new(target))),
+                    .with_target(Arc::new(crate::model_target::ModelTargetRef::new(target)))
+                    .with_cache_prefix_key(config.prompt_cache_key),
             ),
             None => self.llm.clone(),
         };

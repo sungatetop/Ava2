@@ -1,6 +1,6 @@
 //! `fetch` 模块单元测试（经 `#[path]` 挂载为兄弟测试模块）。
 
-use crate::web::fetch::{FetchOutcome, format_fetch_output, html_to_text, parse_headers};
+use crate::web::fetch::{FetchOutcome, format_fetch_output, html_to_markdown, html_to_text, parse_headers};
 
 fn outcome(url: &str, status: u16, content: &str, truncated: bool) -> FetchOutcome {
     FetchOutcome {
@@ -79,4 +79,57 @@ fn strips_html_tags_and_scripts() {
     assert!(text.contains("Body & more"));
     assert!(!text.contains("<"));
     assert!(!text.contains("evil"));
+}
+
+#[test]
+fn markdown_preserves_headings_paragraphs_and_emphasis() {
+    let html = "<h1>Title</h1><p>Hello <strong>bold</strong> and <em>italic</em>.</p><h2>Sub</h2><p>Tail</p>";
+    let md = html_to_markdown(html);
+    assert!(md.contains("# Title"), "h1 → # heading, got: {md}");
+    assert!(md.contains("## Sub"), "h2 → ## heading, got: {md}");
+    assert!(md.contains("**bold**"), "strong → bold, got: {md}");
+    assert!(md.contains("*italic*"), "em → italic, got: {md}");
+    assert!(md.contains("Tail"));
+}
+
+#[test]
+fn markdown_renders_links_lists_and_code() {
+    let html = "<p>See <a href=\"https://example.com\">the site</a>.</p>\
+                <ul><li>one</li><li>two</li></ul>\
+                <ol><li>first</li></ol>\
+                <pre><code>let x = 1;</code></pre>";
+    let md = html_to_markdown(html);
+    assert!(md.contains("[the site](https://example.com)"), "link → markdown, got: {md}");
+    assert!(md.contains("- one"), "ul → dash list, got: {md}");
+    assert!(md.contains("1. first"), "ol → ordered list, got: {md}");
+    assert!(md.contains("```"), "pre → fenced code, got: {md}");
+    assert!(md.contains("let x = 1;"));
+}
+
+#[test]
+fn markdown_renders_gfm_table() {
+    let html = "<table><tr><th>Name</th><th>Value</th></tr><tr><td>a</td><td>1</td></tr></table>";
+    let md = html_to_markdown(html);
+    assert!(md.contains("| Name | Value |"), "header row, got: {md}");
+    assert!(md.contains("| --- | --- |"), "GFM separator, got: {md}");
+    assert!(md.contains("| a | 1 |"), "body row, got: {md}");
+}
+
+#[test]
+fn markdown_drops_scripts_styles_and_hidden() {
+    let html = "<div><script>evil()</script><style>.x{}</style>\
+                <p>visible</p><span hidden>secret</span><noscript>ns</noscript></div>";
+    let md = html_to_markdown(html);
+    assert!(md.contains("visible"));
+    assert!(!md.contains("evil"), "script must be dropped, got: {md}");
+    assert!(!md.contains(".x{}"), "style must be dropped, got: {md}");
+    assert!(!md.contains("secret"), "hidden must be dropped, got: {md}");
+    assert!(!md.contains("ns"), "noscript must be dropped, got: {md}");
+}
+
+#[test]
+fn markdown_collapses_excess_blank_lines() {
+    let html = "<p>a</p><div></div><div></div><div></div><p>b</p>";
+    let md = html_to_markdown(html);
+    assert!(!md.contains("\n\n\n"), "no triple newlines, got: {md:?}");
 }

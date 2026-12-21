@@ -15,6 +15,7 @@ import type {
   GoalAction,
   GoalInfo,
   MessageAttachment,
+  MetaInfo,
   PendingItem,
   PlanInfo,
   ProviderInfo,
@@ -33,42 +34,19 @@ import type {
   TodoItem,
   WorkspaceFile,
 } from "./types";
+import { getRpcBase, setRpcBase, subscribe } from "../api/rpc-client";
+import { call } from "../api/rpc-client";
+import { notificationToFrame } from "../api/rpc-frames";
+import { RpcCallError } from "../api/rpc-errors";
+import { METHOD } from "../api/rpc-methods";
 
 /** 后端基址（boot 时由 loader 经 env.resolveBackendBase 校准） */
-let base = "http://127.0.0.1:9800";
-
 export function setAgentBase(value: string): void {
-  base = value.replace(/\/$/, "");
+  setRpcBase(value);
 }
 
 export function getAgentBase(): string {
-  return base;
-}
-
-interface SessionConn {
-  ws: WebSocket;
-  listeners: Set<(e: AgentEventFrame) => void>;
-}
-
-const conns = new Map<string, SessionConn>();
-
-/** 每会话单条 WS：首个订阅者建立，最后一个退订者关闭 */
-function connFor(sessionId: string): SessionConn {
-  const existing = conns.get(sessionId);
-  if (existing) return existing;
-  const ws = new WebSocket(`${base.replace(/^http/, "ws")}/v1/sessions/${encodeURIComponent(sessionId)}/ws`);
-  const conn: SessionConn = { ws, listeners: new Set() };
-  ws.onmessage = (ev) => {
-    try {
-      const frame = JSON.parse(ev.data as string) as AgentEventFrame;
-      conn.listeners.forEach((fn) => fn(frame));
-    } catch {
-      /* 非 JSON 帧（如 session_not_found 纯文本）忽略 */
-    }
-  };
-  ws.onclose = () => conns.delete(sessionId);
-  conns.set(sessionId, conn);
-  return conn;
+  return getRpcBase();
 }
 
 /** 非 2xx → 统一 Error（带响应文本，便于 App 层 fail-loud 展示） */
@@ -85,95 +63,80 @@ async function unwrap(res: Response): Promise<Response> {
 
 const service: AgentChannel = {
   onSessionEvent(sessionId: string, fn: (e: AgentEventFrame) => void): Disposable {
-    const conn = connFor(sessionId);
-    conn.listeners.add(fn);
-    return {
-      dispose: () => {
-        conn.listeners.delete(fn);
-        if (conn.listeners.size === 0) {
-          conns.delete(sessionId);
-          if (conn.ws.readyState === WebSocket.OPEN || conn.ws.readyState === WebSocket.CONNECTING) conn.ws.close();
-        }
-      },
-    };
+    // 经 rpc-client 的 WS mux 订阅：每会话一条连接，引用归零即关闭。
+    const sub = subscribe(sessionId, (n) => {
+      const frame = notificationToFrame(n);
+      if (frame) fn(frame);
+    });
+    return { dispose: () => sub.dispose() };
   },
 
   async listSessions(): Promise<SessionListItem[]> {
-    const r = await unwrap(await fetch(`${base}/v1/sessions`, { cache: "no-store" }));
-    const data = (await r.json()) as { sessions?: SessionListItem[] };
+    const data = await call<{ sessions?: SessionListItem[] }>(METHOD.session.LIST, {});
     return data.sessions ?? [];
   },
 
-  async listDirs(path?: string, opts?: { files?: boolean }): Promise<DirListing> {
-    const params = new URLSearchParams();
-    if (path) params.set("path", path);
-    if (opts?.files) params.set("files", "1");
-    const query = params.size > 0 ? `?${params}` : "";
-    const r = await unwrap(await fetch(`${base}/v1/fs/dirs${query}`, { cache: "no-store" }));
-    return (await r.json()) as DirListing;
+  listDirs(path?: string, opts?: { files?: boolean }): Promise<DirListing> {
+    const params: Record<string, unknown> = {};
+    if (path) params.path = path;
+    if (opts?.files) params.files = true;
+    return call<DirListing>(METHOD.fs.DIRS, params);
   },
 
   getSession(id: string): Promise<SessionInfo> {
-    return fetch(`${base}/v1/sessions/${encodeURIComponent(id)}`, { cache: "no-store" })
-      .then(unwrap)
-      .then((r) => r.json() as Promise<SessionInfo>);
+    return call<SessionInfo>(METHOD.session.GET, { session_id: id });
   },
 
   /** 创建会话：cwd 为工作目录；agentId 选 Agent 预设（如 `creator` 创造模式），缺省走服务端默认。 */
   createSession(cwd?: string, agentId?: string): Promise<SessionInfo> {
-    const body: Record<string, string> = {};
-    if (cwd) body.cwd = cwd;
-    if (agentId) body.agent = agentId;
-    return fetch(`${base}/v1/sessions`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    })
-      .then(unwrap)
-      .then((r) => r.json() as Promise<SessionInfo>);
+    const params: Record<string, string> = {};
+    if (cwd) params.cwd = cwd;
+    if (agentId) params.agent = agentId;
+    return call<SessionInfo>(METHOD.session.CREATE, params);
   },
 
   async deleteSession(id: string): Promise<void> {
     try {
-      await unwrap(await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }));
+      await call(METHOD.session.DELETE, { session_id: id });
     } catch (e) {
-      // 磁盘与内存都无该会话时 404 属预期（幂等删除）
-      if (!(e instanceof Error) || !e.message.startsWith("HTTP 404")) throw e;
+      // 磁盘与内存都无该会话时 SESSION_NOT_FOUND 属预期（幂等删除）
+      if (!(e instanceof RpcCallError) || !e.isSessionNotFound) throw e;
     }
   },
 
   async getMessages(id: string): Promise<AgentEventFrame[]> {
-    const r = await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/messages`, { cache: "no-store" });
-    if (r.status === 404) return [];
-    return (await unwrap(r)).json() as Promise<AgentEventFrame[]>;
+    try {
+      return await call<AgentEventFrame[]>(METHOD.session.MESSAGES, { session_id: id });
+    } catch (e) {
+      // 会话不存在 → 空历史（对齐原 REST 404 语义）
+      if (e instanceof RpcCallError && e.isSessionNotFound) return [];
+      throw e;
+    }
   },
 
   /** 工作区文件预览：相对路径按会话权限根解析；图片转 data URL；视频/音频/PDF 与
    *  Office 文档返回原始字节（媒体由前端 Blob URL 播放、Office 由解析库渲染）、
    *  其余按文本返回。超过服务端 2 MiB 上限时抛错。 */
   async readWorkspaceFile(path: string, sessionId?: string): Promise<WorkspaceFile> {
-    const query = `path=${encodeURIComponent(path)}${sessionId ? `&session=${encodeURIComponent(sessionId)}` : ""}`;
-    const r = await unwrap(await fetch(`${base}/v1/workspace/file?${query}`, { cache: "no-store" }));
-    const mime = r.headers.get("content-type") ?? "application/octet-stream";
-    if (mime.startsWith("image/")) {
-      const blob = await r.blob();
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(new Error("图片读取失败"));
-        reader.readAsDataURL(blob);
-      });
-      return { path, mime, dataUrl };
-    }
-    const wantsBinary =
-      mime.startsWith("video/") ||
-      mime.startsWith("audio/") ||
-      mime === "application/pdf" ||
-      mime.startsWith("application/vnd.openxmlformats-officedocument");
-    if (wantsBinary) {
-      return { path, mime, buffer: await r.arrayBuffer() };
-    }
-    return { path, mime, text: await r.text() };
+    const params: Record<string, unknown> = { path };
+    if (sessionId) params.session_id = sessionId;
+    const r = await call<{
+      path: string;
+      mime: string;
+      size: number;
+      encoding: "utf8" | "base64";
+      text?: string;
+      data?: string;
+    }>(METHOD.fs.READ, params);
+    if (r.encoding === "utf8") return { path, mime: r.mime, text: r.text ?? "" };
+    const data = r.data ?? "";
+    if (r.mime.startsWith("image/")) return { path, mime: r.mime, dataUrl: `data:${r.mime};base64,${data}` };
+    const buffer = new ArrayBuffer(Math.ceil((data.length * 3) / 4));
+    const view = new Uint8Array(buffer);
+    const binary = atob(data);
+    for (let i = 0; i < binary.length; i += 1) view[i] = binary.charCodeAt(i);
+    // 去掉 base64 填充带来的尾部空字节
+    return { path, mime: r.mime, buffer: view.slice(0, binary.length).buffer as ArrayBuffer };
   },
 
   async send(
@@ -188,223 +151,138 @@ const service: AgentChannel = {
       parts.push({ kind: "file", file: { name: a.name, mimeType: a.mimeType, uri: a.dataUrl } });
     }
     if (parts.length === 0) parts.push({ kind: "text", text: "" });
-    const r = await unwrap(
-      await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/messages`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        // wait=false：202 异步受理，轮次进度经 WS 推送
-        body: JSON.stringify({ parts, wait: false }),
-      }),
+    // wait=false：异步受理，轮次进度经 WS 推送
+    const ack = await call<{ message_id: string; task_id: string; completed: boolean }>(
+      METHOD.session.PROMPT,
+      { session_id: id, parts, wait: false },
     );
-    const ack = (await r.json()) as { sessionId: string; taskId: string; completed: boolean };
-    return { sessionId: ack.sessionId, taskId: ack.taskId, completed: ack.completed };
+    return { sessionId: id, taskId: ack.task_id, completed: ack.completed };
   },
 
   async listModels(): Promise<{ defaultModel: string; providers: ProviderInfo[] }> {
-    const r = await unwrap(await fetch(`${base}/v1/models`, { cache: "no-store" }));
-    const data = (await r.json()) as { defaultModel?: string; providers?: ProviderInfo[] };
+    const data = await call<{ defaultModel?: string; providers?: ProviderInfo[] }>(
+      METHOD.capability.MODELS,
+      {},
+    );
     return { defaultModel: data.defaultModel ?? "", providers: data.providers ?? [] };
   },
 
-  async addModel(input: AddModelInput): Promise<{ provider: string; id: string }> {
-    const r = await unwrap(
-      await fetch(`${base}/v1/models`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(input),
-      }),
-    );
-    return (await r.json()) as { provider: string; id: string };
+  addModel(input: AddModelInput): Promise<{ provider: string; id: string }> {
+    return call<{ provider: string; id: string }>(METHOD.models.ADD, input);
   },
 
   async removeModel(provider: string, model: string): Promise<void> {
-    await unwrap(
-      await fetch(
-        `${base}/v1/models/${encodeURIComponent(provider)}/${encodeURIComponent(model)}`,
-        { method: "DELETE" },
-      ),
-    );
+    await call(METHOD.models.REMOVE, { provider, model });
   },
 
-  async setDefaultModel(model: string): Promise<{ defaultModel: string }> {
-    const r = await unwrap(
-      await fetch(`${base}/v1/models/default`, {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model }),
-      }),
-    );
-    return (await r.json()) as { defaultModel: string };
+  setDefaultModel(model: string): Promise<{ defaultModel: string }> {
+    return call<{ defaultModel: string }>(METHOD.models.DEFAULT_SET, { model });
   },
 
-  async addProvider(input: AddProviderInput): Promise<{ id: string }> {
-    const r = await unwrap(
-      await fetch(`${base}/v1/providers`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(input),
-      }),
-    );
-    return (await r.json()) as { id: string };
+  addProvider(input: AddProviderInput): Promise<{ id: string }> {
+    return call<{ id: string }>(METHOD.providers.ADD, input);
   },
 
   async removeProvider(id: string): Promise<void> {
-    await unwrap(
-      await fetch(`${base}/v1/providers/${encodeURIComponent(id)}`, { method: "DELETE" }),
-    );
+    await call(METHOD.providers.REMOVE, { id });
   },
 
   async listSkills(sessionId?: string): Promise<SkillInfo[]> {
-    const query = sessionId ? `?session=${encodeURIComponent(sessionId)}` : "";
-    const r = await unwrap(await fetch(`${base}/v1/skills${query}`, { cache: "no-store" }));
-    const data = (await r.json()) as { skills?: SkillInfo[] };
+    const data = await call<{ skills?: SkillInfo[] }>(METHOD.capability.SKILLS, {
+      ...(sessionId ? { session_id: sessionId } : {}),
+    });
     return data.skills ?? [];
   },
 
-  async getSkillManager(sessionId?: string): Promise<SkillManagerInfo> {
-    const query = sessionId ? `?session=${encodeURIComponent(sessionId)}` : "";
-    const r = await unwrap(await fetch(`${base}/v1/skills-manager${query}`, { cache: "no-store" }));
-    return (await r.json()) as SkillManagerInfo;
+  getSkillManager(sessionId?: string): Promise<SkillManagerInfo> {
+    return call<SkillManagerInfo>(METHOD.skills.MANAGER_GET, {
+      ...(sessionId ? { session_id: sessionId } : {}),
+    });
   },
 
-  async putSkillManager(disabled: string[], sessionId?: string): Promise<SkillManagerInfo> {
-    const query = sessionId ? `?session=${encodeURIComponent(sessionId)}` : "";
-    const r = await unwrap(
-      await fetch(`${base}/v1/skills-manager${query}`, {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ disabled }),
-      }),
-    );
-    return (await r.json()) as SkillManagerInfo;
+  putSkillManager(disabled: string[], sessionId?: string): Promise<SkillManagerInfo> {
+    return call<SkillManagerInfo>(METHOD.skills.MANAGER_SET, {
+      ...(sessionId ? { session_id: sessionId } : {}),
+      disabled,
+    });
   },
 
-  async installSkillHub(slug: string, sessionId: string): Promise<SkillHubInstallResult> {
-    const r = await unwrap(
-      await fetch(`${base}/v1/skill-hub/install?session=${encodeURIComponent(sessionId)}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ slug }),
-      }),
-    );
-    return (await r.json()) as SkillHubInstallResult;
+  installSkillHub(slug: string, sessionId: string): Promise<SkillHubInstallResult> {
+    return call<SkillHubInstallResult>(METHOD.skills.HUB_INSTALL, {
+      session_id: sessionId,
+      slug,
+    });
   },
 
-  async testModel(input: TestModelInput): Promise<TestModelResult> {
-    const r = await unwrap(
-      await fetch(`${base}/v1/models/test`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(input),
-      }),
-    );
-    return (await r.json()) as TestModelResult;
+  testModel(input: TestModelInput): Promise<TestModelResult> {
+    return call<TestModelResult>(METHOD.models.TEST, input);
   },
 
   async listTasks(): Promise<{ tasks: TaskInfo[] }> {
-    const r = await unwrap(await fetch(`${base}/v1/tasks`, { cache: "no-store" }));
-    const data = (await r.json()) as { tasks?: TaskInfo[] };
+    const data = await call<{ tasks?: TaskInfo[] }>(METHOD.schedules.LIST, {});
     return { tasks: data.tasks ?? [] };
   },
 
-  async createTask(input: CreateTaskInput): Promise<TaskInfo> {
-    const r = await unwrap(
-      await fetch(`${base}/v1/tasks`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(input),
-      }),
-    );
-    return (await r.json()) as TaskInfo;
+  createTask(input: CreateTaskInput): Promise<TaskInfo> {
+    return call<TaskInfo>(METHOD.schedules.CREATE, input);
   },
 
-  async toggleTask(id: string, enabled: boolean): Promise<TaskInfo> {
-    const r = await unwrap(
-      await fetch(`${base}/v1/tasks/${encodeURIComponent(id)}`, {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ enabled }),
-      }),
-    );
-    return (await r.json()) as TaskInfo;
+  toggleTask(id: string, enabled: boolean): Promise<TaskInfo> {
+    return call<TaskInfo>(METHOD.schedules.UPDATE, { id, enabled });
   },
 
-  async updateTask(id: string, input: UpdateTaskInput): Promise<TaskInfo> {
-    const r = await unwrap(
-      await fetch(`${base}/v1/tasks/${encodeURIComponent(id)}`, {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(input),
-      }),
-    );
-    return (await r.json()) as TaskInfo;
+  updateTask(id: string, input: UpdateTaskInput): Promise<TaskInfo> {
+    return call<TaskInfo>(METHOD.schedules.UPDATE, { id, ...input });
   },
 
   async deleteTask(id: string): Promise<void> {
-    await unwrap(
-      await fetch(`${base}/v1/tasks/${encodeURIComponent(id)}`, { method: "DELETE" }),
-    );
+    await call(METHOD.schedules.DELETE, { id });
   },
 
-  async runTask(id: string): Promise<{ id: string; messageId: string }> {
-    const r = await unwrap(
-      await fetch(`${base}/v1/tasks/${encodeURIComponent(id)}/run`, { method: "POST" }),
-    );
-    return (await r.json()) as { id: string; messageId: string };
+  runTask(id: string): Promise<{ id: string; messageId: string }> {
+    return call<{ id: string; messageId: string }>(METHOD.schedules.RUN, { id });
   },
 
   setSessionModel(id: string, model: string): Promise<SessionInfo> {
-    return fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/model`, {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model }),
-    })
-      .then(unwrap)
-      .then((r) => r.json() as Promise<SessionInfo>);
+    return call<SessionInfo>(METHOD.control.MODEL_SET, { session_id: id, model });
   },
 
   setApprovalPreset(
     id: string,
-    preset: "workspace-write" | "auto" | "danger-full-access",
+    preset: "read-only" | "workspace-write" | "auto" | "danger-full-access",
   ): Promise<SessionInfo> {
-    return fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/approval`, {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ preset }),
-    })
-      .then(unwrap)
-      .then((r) => r.json() as Promise<SessionInfo>);
+    return call<SessionInfo>(METHOD.control.APPROVAL_SET, { session_id: id, preset });
   },
 
   listAgents(): Promise<AgentInfo[]> {
-    // GET /v1/agents 顶层即数组
-    return fetch(`${base}/v1/agents`, { cache: "no-store" })
-      .then(unwrap)
-      .then((r) => r.json() as Promise<AgentInfo[]>);
+    // capabilities/agents 顶层即数组
+    return call<AgentInfo[]>(METHOD.capability.AGENTS, {});
   },
 
   async interrupt(id: string): Promise<void> {
-    await unwrap(await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/interrupt`, { method: "POST" }));
+    await call(METHOD.session.INTERRUPT, { session_id: id });
   },
 
   async compact(id: string): Promise<void> {
-    await unwrap(await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/compact`, { method: "POST" }));
+    await call(METHOD.session.COMPACT, { session_id: id });
   },
 
   async runCommand(id: string, name: string, args = ""): Promise<CommandResultInfo> {
-    const r = await unwrap(
-      await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/commands`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name, args }),
-      }),
-    );
-    return (await r.json()) as CommandResultInfo;
+    return call<CommandResultInfo>(METHOD.session.COMMANDS_RUN, {
+      session_id: id,
+      name,
+      args,
+    });
+  },
+
+  meta(): Promise<MetaInfo> {
+    return call<MetaInfo>(METHOD.capability.META, {});
   },
 
   async getPending(id: string): Promise<PendingItem[]> {
-    const r = await unwrap(await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/pending`, { cache: "no-store" }));
-    const data = (await r.json()) as { pending?: PendingItem[] };
+    const data = await call<{ pending?: PendingItem[] }>(METHOD.session.PENDING, {
+      session_id: id,
+    });
     return data.pending ?? [];
   },
 
@@ -413,83 +291,57 @@ const service: AgentChannel = {
     requestId: string,
     decision: "approve" | "approve_for_session" | "deny",
   ): Promise<void> {
-    await unwrap(
-      await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/approvals/${encodeURIComponent(requestId)}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ decision }),
-      }),
-    );
+    await call(METHOD.input.APPROVAL_REPLY, {
+      session_id: id,
+      request_id: requestId,
+      decision,
+    });
   },
 
   async replyPlanReview(id: string, requestId: string, verdict: "approve" | "keep_planning" | "dismissed"): Promise<void> {
-    await unwrap(
-      await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/plan-reviews/${encodeURIComponent(requestId)}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ verdict }),
-      }),
-    );
+    await call(METHOD.input.PLAN_REVIEW_REPLY, {
+      session_id: id,
+      request_id: requestId,
+      verdict,
+    });
   },
 
   async answerQuestion(id: string, requestId: string, answers: AnswerInput[]): Promise<void> {
-    await unwrap(
-      await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/questions/${encodeURIComponent(requestId)}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ answers }),
-      }),
-    );
+    await call(METHOD.input.QUESTION_REPLY, {
+      session_id: id,
+      request_id: requestId,
+      answers,
+    });
   },
 
   async getTodos(id: string): Promise<TodoItem[]> {
-    const r = await unwrap(await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/todos`, { cache: "no-store" }));
-    const data = (await r.json()) as { todos?: TodoItem[] };
+    const data = await call<{ todos?: TodoItem[] }>(METHOD.session.TODOS, { session_id: id });
     return data.todos ?? [];
   },
 
-  async getGoal(id: string): Promise<GoalInfo | null> {
-    const r = await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/goal`, { cache: "no-store" });
-    if (r.status === 404) return null;
-    return (await unwrap(r)).json() as Promise<GoalInfo | null>;
+  getGoal(id: string): Promise<GoalInfo | null> {
+    return call<GoalInfo | null>(METHOD.control.GOAL_GET, { session_id: id });
   },
 
-  async setGoal(id: string, input: SetGoalInput): Promise<GoalInfo | null> {
-    const r = await unwrap(
-      await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/goal`, {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(input),
-      }),
-    );
-    return (await r.json()) as GoalInfo | null;
+  setGoal(id: string, input: SetGoalInput): Promise<GoalInfo | null> {
+    return call<GoalInfo | null>(METHOD.control.GOAL_SET, { session_id: id, ...input });
   },
 
-  async goalAction(id: string, action: GoalAction, revision: number, reason?: string): Promise<GoalInfo | null> {
-    const r = await unwrap(
-      await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/goal/actions`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action, revision, ...(reason ? { reason } : {}) }),
-      }),
-    );
-    return (await r.json()) as GoalInfo | null;
+  goalAction(id: string, action: GoalAction, revision: number, reason?: string): Promise<GoalInfo | null> {
+    return call<GoalInfo | null>(METHOD.control.GOAL_ACTION, {
+      session_id: id,
+      action,
+      revision,
+      ...(reason ? { reason } : {}),
+    });
   },
 
-  async getPlan(id: string): Promise<PlanInfo> {
-    const r = await unwrap(await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/plan`, { cache: "no-store" }));
-    return (await r.json()) as PlanInfo;
+  getPlan(id: string): Promise<PlanInfo> {
+    return call<PlanInfo>(METHOD.control.PLAN_GET, { session_id: id });
   },
 
-  async setPlan(id: string, active: boolean): Promise<PlanInfo> {
-    const r = await unwrap(
-      await fetch(`${base}/v1/sessions/${encodeURIComponent(id)}/plan`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ active }),
-      }),
-    );
-    return (await r.json()) as PlanInfo;
+  setPlan(id: string, active: boolean): Promise<PlanInfo> {
+    return call<PlanInfo>(METHOD.control.PLAN_SET, { session_id: id, active });
   },
 };
 
@@ -504,7 +356,7 @@ export function getAgent(): AgentChannel {
  *  net 能力面包装校验，本函数只负责传输。 */
 export async function netFetch(input: NetFetchRequest): Promise<NetFetchResult> {
   const r = await unwrap(
-    await fetch(`${base}/v1/net/fetch`, {
+    await fetch(`${getRpcBase()}/v1/net/fetch`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(input),

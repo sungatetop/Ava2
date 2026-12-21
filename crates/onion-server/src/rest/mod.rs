@@ -1,9 +1,18 @@
 //! `/v1` RESTful API：路由装配 + 会话定位助手。
 //!
-//! 契约面向开发者脚本与未来 web 前端（与 A2A 面并存、共用同一
-//! `SessionRegistry` / `Runtime`）。会话事件订阅双通道：SSE
-//! （`/v1/sessions/{id}/events`）与 WS（`/v1/sessions/{id}/ws`）。
-//! 所有端点由 [`crate::rest::error::ApiError`] 统一错误模型返回。
+//! **状态：兼容层（deprecated for new features）**。前端已迁移到 `/rpc`
+//! （JSON-RPC 2.0，见 `crate::rpc_endpoint`），新能力一律只加 RPC 方法。
+//! 本面保留给 curl / 脚本调试，以及**传输形态专有**的少数端点：
+//!
+//! | 端点 | 保留理由 |
+//! |---|---|
+//! | `GET /v1/apps/{id}/{*path}` | ESM 静态产物，浏览器直接 import |
+//! | `POST /v1/attachments/{images,files}` | multipart 上传 |
+//! | `POST /v1/net/fetch` | 受控外联代理（语义是转发 HTTP，非方法调用） |
+//! | `GET /v1/sessions/{id}/events` | SSE 调试通道（`/rpc/events` 已覆盖） |
+//!
+//! 其余 handler 均为**薄适配**：业务实现在 [`crate::rpc_ops`]，与 RPC 面共用。
+//! 迁移计划见 `docs/solutions/frontend-rpc-migration-plan.md`。
 
 pub(crate) mod error;
 
@@ -13,17 +22,17 @@ pub(crate) mod attachments;
 mod capabilities;
 mod commands;
 mod control;
-mod deliverables;
+pub(crate) mod deliverables;
 pub(crate) mod dto;
 mod events;
-mod files;
-mod fsdirs;
+pub(crate) mod files;
+pub(crate) mod fsdirs;
 mod inputs;
 mod models;
 mod net;
 pub(crate) mod schedules;
 mod sessions;
-mod skill_hub;
+pub(crate) mod skill_hub;
 mod skills_manager;
 mod ws;
 

@@ -4,11 +4,108 @@ use serde_json::json;
 
 use crate::tools::ToolPort;
 use crate::types::ToolCall;
-use crate::web::search::{Source, WebSearchTool, format_search_output, map_anthropic_response, merge_search_results, parse_search_args};
+use crate::web::search::{
+    SearchProvider, Source, WebSearchTool, format_search_output, map_anthropic_response,
+    map_tavily_response, merge_search_results, parse_search_args,
+};
 use tokio_util::sync::CancellationToken;
 
 fn tool() -> WebSearchTool {
-    WebSearchTool::new(String::new(), String::new(), 8, 4)
+    WebSearchTool::new(SearchProvider::Anthropic, String::new(), String::new(), String::new(), 8, 4)
+}
+
+fn tavily_tool() -> WebSearchTool {
+    WebSearchTool::new(
+        SearchProvider::Tavily,
+        String::new(),
+        String::new(),
+        "tvly-test".to_string(),
+        8,
+        4,
+    )
+}
+
+#[test]
+fn provider_parse_is_case_insensitive_and_defaults_to_anthropic() {
+    assert_eq!(SearchProvider::parse("tavily"), SearchProvider::Tavily);
+    assert_eq!(SearchProvider::parse("TAVILY"), SearchProvider::Tavily);
+    assert_eq!(SearchProvider::parse(" Tavily "), SearchProvider::Tavily);
+    assert_eq!(SearchProvider::parse("anthropic"), SearchProvider::Anthropic);
+    assert_eq!(SearchProvider::parse(""), SearchProvider::Anthropic);
+    assert_eq!(SearchProvider::parse("unknown"), SearchProvider::Anthropic);
+}
+
+#[test]
+fn tavily_endpoint_falls_back_to_default_base() {
+    let tool = tavily_tool();
+    assert_eq!(tool.endpoint(), "https://api.tavily.com/search");
+    // 显式配置 base 时用配置值。
+    let configured = WebSearchTool::new(
+        SearchProvider::Tavily,
+        "https://proxy.example.com/".to_string(),
+        String::new(),
+        "k".to_string(),
+        8,
+        4,
+    );
+    assert_eq!(configured.endpoint(), "https://proxy.example.com/search");
+}
+
+#[test]
+fn config_error_names_the_missing_setting() {
+    // anthropic 未配置 base_url → 报错提示两个 provider 的配置方式。
+    let error = tool().config_error().unwrap_or_default();
+    assert!(error.contains("ONION_WEB_SEARCH_BASE_URL"));
+    assert!(error.contains("tavily"));
+    // tavily 缺 api_key → 报错点名该变量。
+    let missing_key = WebSearchTool::new(
+        SearchProvider::Tavily,
+        String::new(),
+        String::new(),
+        String::new(),
+        8,
+        4,
+    );
+    assert!(missing_key
+        .config_error()
+        .unwrap_or_default()
+        .contains("ONION_WEB_SEARCH_API_KEY"));
+    // 配置齐全 → 无错误。
+    assert!(tavily_tool().config_error().is_none());
+}
+
+#[test]
+fn tavily_response_maps_answer_and_results() {
+    let payload = json!({
+        "answer": "Short answer.",
+        "results": [
+            { "url": "https://a.example", "title": "A", "content": "snippet a", "published_date": "2026-01-01" },
+            { "url": "https://b.example", "title": "B", "content": "snippet b" },
+            { "url": "https://a.example", "title": "dup", "content": "dup" }
+        ]
+    });
+    let outcome = map_tavily_response(&payload, 8).unwrap_or_else(|e| panic!("map failed: {e}"));
+    assert_eq!(outcome.content.as_deref(), Some("Short answer."));
+    assert_eq!(outcome.sources.len(), 2, "duplicate url must be dropped");
+    assert_eq!(outcome.sources[0].url, "https://a.example");
+    assert_eq!(outcome.sources[0].snippet.as_deref(), Some("snippet a"));
+    assert_eq!(outcome.sources[0].published_at.as_deref(), Some("2026-01-01"));
+    assert!(!outcome.truncated);
+}
+
+#[test]
+fn tavily_response_truncates_and_rejects_empty() {
+    let payload = json!({
+        "results": [
+            { "url": "https://a.example" },
+            { "url": "https://b.example" }
+        ]
+    });
+    let outcome = map_tavily_response(&payload, 1).unwrap_or_else(|e| panic!("map failed: {e}"));
+    assert_eq!(outcome.sources.len(), 1);
+    assert!(outcome.truncated);
+    assert!(map_tavily_response(&json!({ "results": [] }), 8).is_err());
+    assert!(map_tavily_response(&json!({}), 8).is_err());
 }
 
 #[test]

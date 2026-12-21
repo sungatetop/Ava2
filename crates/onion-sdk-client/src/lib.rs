@@ -161,7 +161,16 @@ pub struct OnionSdkClient {
 impl OnionSdkClient {
     /// spawn `onion-sdk-server` 子进程并握手 `initialize`。
     pub fn spawn(server_bin: &str) -> Result<Self, String> {
+        Self::spawn_with_args(server_bin, &[])
+    }
+
+    /// spawn 指定二进制 + 参数并握手 `initialize`。
+    ///
+    /// 用于接入统一入口：`spawn_with_args("onion-cli", &["--stdio", "sdk"])`
+    /// 与 `spawn("onion-sdk-server")` 等价（后者为兼容 shim）。
+    pub fn spawn_with_args(server_bin: &str, args: &[&str]) -> Result<Self, String> {
         let mut child = std::process::Command::new(server_bin)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

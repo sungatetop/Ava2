@@ -4,7 +4,10 @@
 //! footer + 问题面板。
 //!
 //! - **按键路由**：overlay 打开 → 选择器状态机；Ctrl+M → 打开 /model 选择器；
-//!   Esc / Ctrl+C → 退出；其余 → 编辑器（Enter 提交行）。
+//!   Ctrl+R → 反向搜索输入历史；Ctrl+T → 推理显隐；Ctrl+E → 工具展开；
+//!   Shift+Tab → 循环切换审批预设；Esc / Ctrl+C → 退出；其余 → 编辑器。
+//! - **行编辑**：Enter 提交、Shift+Enter 多行、Tab 补全斜杠命令；历史与 REPL
+//!   共享 `<root>/history.jsonl`（提交时追加，启动时载入）。
 //! - **turn 驱动**：所有外部输入经 inbox 投递，由 turn 循环以空轮消费
 //!   （对齐 onion-cli `spawn_turn`）；反馈经通道回主循环
 //!   渲染，不 `println!`（全屏画面被污染）。
@@ -39,7 +42,7 @@ use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use onion::ask_user::types::AskUserQuestion;
-use onion::assemble::{assemble_runtime, FrontDoor};
+use onion_runtime::assemble::{assemble_runtime, FrontDoor};
 use onion::runtime::Runtime;
 use tokio::sync::mpsc;
 
@@ -65,12 +68,33 @@ enum Panel {
     AskUser { questions: Vec<AskUserQuestion> },
 }
 
-/// 终端输入事件（按键 + 鼠标滚轮统一入口）。
+/// 终端输入事件（按键 + 鼠标滚轮 + 粘贴统一入口）。
 #[derive(Debug)]
 enum UiEvent {
     Key(KeyEvent),
     /// 滚轮一格（alternate screen 无 scrollback，滚轮转视口滚动）。
     Wheel { up: bool },
+    /// 终端 bracketed paste 的整段原文（多行文本一次到达，不逐字符走按键）。
+    Paste(String),
+}
+
+/// 粘贴内容判定：整段是**已存在的本地图片文件路径** → 作为附件路径返回；
+/// 否则 None（按普通文本插入编辑器）。
+///
+/// 仅接受单行、无空白、扩展名属图片白名单且文件存在者——粘贴文本中恰好含
+/// `.png` 字样的句子不会被误判为附件。
+fn paste_attachment(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) || trimmed.contains('\n') {
+        return None;
+    }
+    let path = std::path::Path::new(trimmed);
+    let is_image = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"))
+        .unwrap_or(false);
+    (is_image && path.is_file()).then(|| trimmed.to_string())
 }
 
 /// 交互面状态：选择器 + 编辑器 + 问题面板 + 当前 model。
@@ -88,6 +112,8 @@ struct Ui {
     catalog: onion::provider_catalog::ProviderCatalog,
     /// 当前 model（footer idle 态展示；`/model` 切换后随之更新）。
     model: String,
+    /// 当前审批预设名（footer 展示；`/permission` / `Shift+Tab` 后随之更新）。
+    preset: String,
     /// 启动工作目录（banner 展示快照）。
     cwd: String,
     /// 最近一轮报告（turn, steps）：footer 轮次统计（TurnReport 驱动）。
@@ -99,23 +125,38 @@ struct Ui {
     scroll_top: Option<usize>,
     /// 本帧滚动意图（按键/滚轮产出，redraw 结算后清空）。
     scroll_intent: Option<ScrollIntent>,
+    /// 输入历史落盘路径（提交时追加一行；启动时从这里载入）。
+    history_path: std::path::PathBuf,
+    /// 待随下一条普通消息投递的图片路径（粘贴图片路径入列；提交时装载）。
+    attachments: Vec<String>,
 }
 
 impl Ui {
-    fn new(catalog: &onion::provider_catalog::ProviderCatalog, model: String, cwd: String) -> Self {
+    fn new(
+        catalog: &onion::provider_catalog::ProviderCatalog,
+        model: String,
+        cwd: String,
+        preset: String,
+    ) -> Self {
+        // 输入历史跨会话共享（`<root>/history.jsonl`），与 TUI/REPL 同口径。
+        let history_path = onion::paths::history_file(&onion::paths::data_home());
+        let history = onion::history::History::load(&history_path, onion::history::DEFAULT_CAP);
         Self {
             picker: ModelPicker::from_catalog(catalog),
-            editor: Editor::new(),
+            editor: Editor::with_history(history),
             panel: PromptPanel::new(),
             active: None,
             form: ProviderForm::closed(),
             catalog: catalog.clone(),
             model,
+            preset,
             cwd,
             turn_stats: None,
             view: ViewState::default(),
             scroll_top: None,
             scroll_intent: None,
+            history_path,
+            attachments: Vec::new(),
         }
     }
 
@@ -139,6 +180,9 @@ enum Routed {
     FormSubmitted(FormResult),
     /// 取消活动轮（`CancellationToken`）；无活动轮时视为退出请求。
     Cancel,
+    /// Shift+Tab：循环切换审批预设（经 `Commands::cycle_permission` 执行，
+    /// 与 `/permission <name>` 同一实现）。
+    CyclePermission,
     /// 视图级清空 transcript（durable 日志不动）。
     ClearTranscript,
     /// 退出（restore 终端）。
@@ -147,9 +191,10 @@ enum Routed {
 
 /// 按键路由（设计文档 §7.1 / §7.3）：
 /// overlay 打开 → 选择器状态机（按键不落到编辑器）；`Ctrl+M` → 开选择器；
-/// `Ctrl+R`/`Ctrl+E`/`Ctrl+L`/`Ctrl+U` → 视图级开关；`Esc` → 取消活动轮
-/// （空闲时退出）；`Ctrl+C` → 取消活动轮（空闲时退出）；其余 → 编辑器
-/// （`Enter` 提交行）。
+/// `Ctrl+R` → 反向搜索历史、`Ctrl+T` → 推理显隐、`Ctrl+E` → 工具展开、
+/// `Ctrl+L` → 重绘、`Ctrl+U` → 清屏；`Esc` → 取消活动轮（空闲时退出）；
+/// `Ctrl+C` → 取消活动轮（空闲时退出）；`Tab` → 补全斜杠命令；其余 → 编辑器
+/// （`Enter` 提交行、`Shift+Enter` 换行）。
 fn route_key(key: KeyEvent, ui: &mut Ui, busy: bool) -> Routed {
     // /provider 表单打开：按键落到表单状态机（不落编辑器/选择器）。
     if ui.form.is_open() {
@@ -164,6 +209,15 @@ fn route_key(key: KeyEvent, ui: &mut Ui, busy: bool) -> Routed {
             None => Routed::Redraw,
         };
     }
+    // Ctrl+C 优先于一切编辑器态：活动轮取消，空闲退出（搜索中也生效）。
+    if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
+        return if busy { Routed::Cancel } else { Routed::Quit };
+    }
+    // 反向搜索态：按键全归编辑器（`Esc` 取消搜索而非退出 TUI）。
+    if ui.editor.is_searching() {
+        ui.editor.handle_key(key);
+        return Routed::Redraw;
+    }
     if key.modifiers == KeyModifiers::CONTROL {
         match key.code {
             // 开 /model 选择器。
@@ -171,8 +225,13 @@ fn route_key(key: KeyEvent, ui: &mut Ui, busy: bool) -> Routed {
                 ui.picker.open(&ui.model);
                 return Routed::Redraw;
             }
-            // 推理显隐切换。
+            // 反向增量搜索历史（主流 CLI 约定）；推理显隐改到 Ctrl+T。
             KeyCode::Char('r') => {
+                ui.editor.start_search();
+                return Routed::Redraw;
+            }
+            // 推理显隐切换。
+            KeyCode::Char('t') => {
                 ui.view.toggle_thinking();
                 return Routed::Redraw;
             }
@@ -185,10 +244,6 @@ fn route_key(key: KeyEvent, ui: &mut Ui, busy: bool) -> Routed {
             KeyCode::Char('l') => return Routed::Redraw,
             // 视图级清空 transcript。
             KeyCode::Char('u') => return Routed::ClearTranscript,
-            // Ctrl+C：活动轮优先取消，空闲才退出。
-            KeyCode::Char('c') => {
-                return if busy { Routed::Cancel } else { Routed::Quit };
-            }
             _ => {}
         }
     }
@@ -208,9 +263,25 @@ fn route_key(key: KeyEvent, ui: &mut Ui, busy: bool) -> Routed {
         }
         _ => {}
     }
+    // Shift+Tab（crossterm 报 `BackTab`）：循环切换审批预设（对齐 Claude Code
+    // 的 Shift+Tab 权限档位循环；语义与 `/permission <name>` 同一实现）。
+    if key.code == KeyCode::BackTab {
+        return Routed::CyclePermission;
+    }
+    // Tab 补全：候选来自命令目录（斜杠命令，目录名含用法后缀，取首词）。
+    if key.code == KeyCode::Tab {
+        let catalog = crate::commands::command_catalog();
+        let candidates: Vec<&str> = catalog
+            .iter()
+            .map(|(name, _)| name.split_whitespace().next().unwrap_or(name))
+            .collect();
+        ui.editor.complete(&candidates);
+        return Routed::Redraw;
+    }
     match ui.editor.handle_key(key) {
-        Some(line) => Routed::Submit(line),
-        None => Routed::Redraw,
+        crate::editor::Outcome::Submit(line) => Routed::Submit(line),
+        crate::editor::Outcome::Complete => Routed::Redraw,
+        crate::editor::Outcome::None => Routed::Redraw,
     }
 }
 
@@ -248,6 +319,12 @@ async fn main() -> std::io::Result<()> {
                     continue;
                 }
                 if key_tx.send(UiEvent::Key(key)).is_err() {
+                    break;
+                }
+            }
+            Ok(Event::Paste(text)) => {
+                // 整段原文一次到达：图片路径 → 附件，其余按文本插入编辑器。
+                if key_tx.send(UiEvent::Paste(text)).is_err() {
                     break;
                 }
             }
@@ -298,6 +375,7 @@ async fn main() -> std::io::Result<()> {
             &commands.provider_catalog,
             current_model_of(&commands),
             root.to_string_lossy().to_string(),
+            commands.current_preset_name(),
         );
         let mut feedback = FeedbackRing::new();
 
@@ -340,6 +418,23 @@ async fn main() -> std::io::Result<()> {
                                 ScrollIntent::Down(ScrollStep::Lines(3))
                             });
                         }
+                        // 粘贴：图片路径 → 附件（输入框上方提示），其余文本插入编辑器。
+                        UiEvent::Paste(text) => match paste_attachment(&text) {
+                            Some(path) => {
+                                ui.attachments.push(path.clone());
+                                feedback.push(format!("（已附加图片：{path}）"));
+                            }
+                            None => {
+                                // overlay 打开时拒绝落编辑器（选择器/表单拦截按键，
+                                // 粘贴同理），避免内容写进看不见的缓冲。
+                                if ui.active.is_none()
+                                    && matches!(ui.picker.state(), PickerState::Closed)
+                                    && !ui.form.is_open()
+                                {
+                                    ui.editor.insert_str(&text);
+                                }
+                            }
+                        },
                         UiEvent::Key(key) => {
                             let line = match route_key(key, &mut ui, driver.busy()) {
                                 Routed::Redraw => None,
@@ -353,6 +448,13 @@ async fn main() -> std::io::Result<()> {
                                     pump.clear_transcript();
                                     None
                                 }
+                                Routed::CyclePermission => {
+                                    let mut fb = crate::commands::Feedback::new();
+                                    commands.cycle_permission(&mut fb);
+                                    feedback.extend(fb);
+                                    ui.preset = commands.current_preset_name();
+                                    None
+                                }
                                 Routed::Picked(picked) => Some(format!("/model {picked}")),
                                 Routed::FormSubmitted(result) => {
                                     // /provider 表单提交：写回 providers.json + 刷新目录。
@@ -362,9 +464,13 @@ async fn main() -> std::io::Result<()> {
                                 Routed::Submit(line) => Some(line),
                             };
                             if let Some(line) = line {
-                                let (fb, action) = commands.dispatch(&line).await;
+                                // 历史落盘（失败不阻断交互：输入已进内存历史）。
+                                let _ = onion::history::History::append(&ui.history_path, &line);
+                                let (fb, action) =
+                                    commands.dispatch(&line, &mut ui.attachments).await;
                                 feedback.extend(fb);
                                 ui.model = current_model_of(&commands);
+                                ui.preset = commands.current_preset_name();
                                 // 提交即回底：新轮内容从跟随态展示。
                                 ui.scroll_top = None;
                                 ui.scroll_intent = None;
@@ -598,10 +704,18 @@ fn compose(
     height: u16,
 ) -> Frame {
     let overlay = overlay_lines(ui);
-    let feedback_lines: Vec<String> = feedback.lines().cloned().collect();
+    let mut feedback_lines: Vec<String> = feedback.lines().cloned().collect();
+    // 待投递附件提示：贴底展示在输入框上方（随下一条普通消息一并投递）。
+    if !ui.attachments.is_empty() {
+        feedback_lines.push(format!(
+            "（待投递附件 {} 张：{}）",
+            ui.attachments.len(),
+            ui.attachments.join("，")
+        ));
+    }
     // 命令提示：仅空闲交互面（选择器 / 面板未打开）且缓冲以 `/` 开头时展示，
     // 避免与 overlay 叠加混淆。
-    let buffer = ui.editor.line().strip_prefix("> ").unwrap_or("").to_string();
+    let buffer = ui.editor.text().to_string();
     let hints = match ui.active {
         None if matches!(ui.picker.state(), PickerState::Closed) && !ui.form.is_open() => {
             crate::commands::command_hints(&buffer)
@@ -609,7 +723,9 @@ fn compose(
         _ => Vec::new(),
     };
     // footer：右下角状态行（右对齐，右侧留 1 列防换行）+ model 名红色 accent。
-    let mut footer_text = turn.state.render(transcript, &ui.model, budget, ui.turn_stats);
+    let mut footer_text =
+        turn.state
+            .render(transcript, &ui.model, budget, ui.turn_stats, &ui.preset);
     // 冻结回看时 footer 前缀滚动状态提示（可发现性：告知 PgDn 回底）。
     if ui.scroll_top.is_some() {
         footer_text = format!("↑ 回看中 PgDn 回底 · {footer_text}");
@@ -630,18 +746,23 @@ fn compose(
     let scroll_free = ui.active.is_some()
         || !matches!(ui.picker.state(), PickerState::Closed)
         || ui.form.is_open()
-        || !hints.is_empty();
+        || !hints.is_empty()
+        || ui.editor.is_searching();
     let (scroll_top, scroll_intent) = if scroll_free {
         (None, None)
     } else {
         (ui.scroll_top, ui.scroll_intent)
     };
+    // 光标位置：编辑器给出（逻辑行, 行内显示列），宿主导出到帧输入。
+    let (row, col) = ui.editor.cursor();
     assemble(FrameInput {
         transcript: transcript.nodes(),
         feedback: &feedback_lines,
         overlay: &overlay,
-        prompt: ui.editor.line(),
-        cursor_col: ui.editor.cursor_col(),
+        prompt: ui.editor.text().to_string(),
+        cursor_row: row,
+        cursor_col: col,
+        search: ui.editor.search_line(),
         footer,
         view: ui.view,
         streaming: turn.streaming,

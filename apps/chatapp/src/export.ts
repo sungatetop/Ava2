@@ -3,7 +3,7 @@
 import type { AgentChannel, SessionListItem } from "@ava-ai/app-sdk";
 import type { ChatItem } from "./chat-types";
 import { framesToItems } from "./frame-reducer";
-import { firstLine } from "./format";
+import { firstLine, toolInputSummary } from "./format";
 import { sessionLabel, sessionTime } from "./session-store";
 
 /** 单条工具步骤 → markdown 列表行（失败标注，结果只取首行摘要） */
@@ -37,7 +37,13 @@ export function itemsToMarkdown(items: ChatItem[]): string {
     }
     if (item.kind !== "turn") continue;
     if (item.steps.length > 0) {
-      const lines = item.steps.map((s) => stepLine(s.name, s.isError, firstLine(s.resultText ?? s.inputText ?? "", 120)));
+      const lines = item.steps.map((s) =>
+        stepLine(
+          s.name,
+          s.isError,
+          s.resultText ? firstLine(s.resultText, 120) : toolInputSummary(s.inputText, 120),
+        ),
+      );
       blocks.push(`> 工具调用\n>\n${lines.map((l) => `> ${l}`).join("\n")}`);
     }
     if (item.answer.trim()) blocks.push(`## 助手\n\n${item.answer.trim()}`);

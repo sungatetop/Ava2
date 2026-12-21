@@ -79,6 +79,18 @@ fn execute_plain(request: &SandboxExecRequest) -> Result<SandboxExecResult, Stri
 
 /// 隔离执行（read-only / workspace-write）：受限 token + 路径 ACL + Job Object。
 fn execute_isolated(request: &SandboxExecRequest) -> Result<SandboxExecResult, String> {
+    // 用户主目录整树防御（workspace-write）：可写根授权会在 `cwd` 上落一条可继承的
+    // grant-write ACE，`SetNamedSecurityInfoW` 同步递归传播到整棵既有子树——主目录
+    // （数万至数十万条目）的单条命令级传播不可用，且等于对整个用户数据放写。直接以
+    // 沙箱拒绝返回（`sandbox_denied`），联动上层升级审批（重放固定 danger-full-access，
+    // 不落 ACL）。
+    if request.mode == SandboxMode::WorkspaceWrite && is_user_profile_root(&request.cwd) {
+        return Ok(SandboxExecResult::denied(
+            String::new(),
+            "onion-sandbox: workspace-write 拒绝在用户主目录整树授权 — 工作区应指向项目目录".into(),
+        ));
+    }
+
     // 1. 受限 token（一并取 logon SID：受限 token 的访问检查要求「常规 SID 与
     //    restricting SID 双重通过」，workspace-write 的可写根授权即授给它）。
     let (h_token, logon_sid) = unsafe { create_restricted_token()? };
@@ -101,11 +113,19 @@ fn execute_isolated(request: &SandboxExecRequest) -> Result<SandboxExecResult, S
     let mut proc = unsafe { spawn_isolated(h_token, &request.program, &request.command, &request.cwd) }?;
     unsafe { CloseHandle(h_token) };
 
-    // 4. 等待退出。
+    // 4. 并发排空输出管道：必须先起读线程再等退出——匿名管道缓冲有限（约 4KB），
+    //    大输出子进程写满后阻塞直至父进程读走；若先 wait 后 read 则互锁（子进程
+    //    不退出、父进程不读），实测 curl 拉 JSON 大于缓冲即挂死到工具超时。
+    //    linux/macos 走 `std::process::Command::output()`（内部并发排空）无此问题。
+    let h_output_read = proc.h_output_read;
+    proc.h_output_read = std::ptr::null_mut();
+    // 裸指针句柄非 Send，经 usize 转入读线程（句柄值跨线程传递合法：仅父线程创建
+    // 与关闭，读线程只消费到 EOF）。
+    let read_handle = h_output_read as usize;
+    let reader = std::thread::spawn(move || unsafe { read_output(read_handle as HANDLE) });
     let exit_code = unsafe { wait_for_process(proc.h_process) };
-    // 5. 读输出。
-    let output = unsafe { read_output(proc.h_output_read).unwrap_or_default() };
-    // 6. 释放句柄（写授权保留在本工作区，见第 2 步）。
+    let output = reader.join().ok().and_then(|result| result.ok()).unwrap_or_default();
+    // 5. 释放句柄（h_output_read 已 move 进读线程，此处置空避免重复关闭）。
     unsafe { cleanup_process(&mut proc) };
 
     // 沙箱拒绝判定：以「输出含访问拒绝特征」为准，**不以退出码为前提**。
@@ -121,36 +141,17 @@ fn execute_isolated(request: &SandboxExecRequest) -> Result<SandboxExecResult, S
     Ok(SandboxExecResult::ok(exit_code, output, String::new()))
 }
 
-/// 访问拒绝输出标记（小写匹配）：受限 token 下越界写会由 OS 以 access denied /
-/// UnauthorizedAccessException 形态回给子进程，文案随 shell 与系统语言不同。
-const ACCESS_DENIED_MARKERS: &[&str] = &[
-    "access is denied",
-    "access denied",
-    // .NET / PowerShell 越界写标准文案：`Access to the path '...' is denied.`
-    "is denied",
-    "permission denied",
-    "unauthorizedaccessexception",
-    "operation not permitted",
-    "拒绝访问",
-    "访问被拒绝",
-    "权限不足",
-];
+/// 访问拒绝判定复用跨平台共享实现（`policy::looks_like_access_denied`）：
+/// 三平台同口径，避免各写一份标记表。
+pub use super::policy::looks_like_access_denied;
 
-/// 输出是否呈现「访问被拒绝」特征（用于区分沙箱拦截与命令自身失败）。
-///
-/// 先按原文匹配；未命中再「去掉全部空白」重比一次：PowerShell 会按控制台宽度把长错误
-/// 标识折行（实测 `UnauthorizedAcc` + 换行 + 若干空格 + `essException`），直接子串匹配
-/// 会漏判真正的越界拒绝。
-fn looks_like_access_denied(output: &str) -> bool {
-    let lowered = output.to_lowercase();
-    if ACCESS_DENIED_MARKERS.iter().any(|marker| lowered.contains(marker)) {
-        return true;
-    }
-    let compact: String = lowered.chars().filter(|c| !c.is_whitespace()).collect();
-    ACCESS_DENIED_MARKERS.iter().any(|marker| {
-        let marker: String = marker.chars().filter(|c| !c.is_whitespace()).collect();
-        compact.contains(&marker)
-    })
+/// `path` 是否为当前用户主目录本体（归一化后比较，容忍尾分隔符 / 大小写差异）。
+/// 路径不存在（canonicalize 失败）按「不是主目录」处理，交由后续 ACL 流程报错。
+fn is_user_profile_root(path: &Path) -> bool {
+    let Ok(profile) = std::env::var("USERPROFILE") else { return false };
+    let Ok(profile) = std::fs::canonicalize(profile) else { return false };
+    let Ok(path) = std::fs::canonicalize(path) else { return false };
+    path == profile
 }
 
 /// 受限 token + Job Object 创建子进程，返回进程句柄与输出管道读端。

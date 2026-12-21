@@ -1,0 +1,34 @@
+{
+  "name": "@ava-ai/sdk",
+  "version": "0.1.0",
+  "description": "ava2 边车 TypeScript SDK：双传输单门面（HTTP REST / 托管 stdio JSON-RPC），类型与 wire 1:1 镜像，零运行时依赖。",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/sse.test.mjs test/errors.test.mjs test/stdio-frames.test.mjs test/executable.test.mjs"
+  },
+  "keywords": [
+    "ava2",
+    "onion",
+    "agent",
+    "sdk"
+  ],
+  "license": "UNLICENSED"
+}

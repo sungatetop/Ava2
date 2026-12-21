@@ -9,6 +9,9 @@ import { parseManifest } from "./manifest";
 import { setAgentBase } from "./agent";
 import { resolveBackendBase } from "./env";
 import { appAssetUrl, listInstalled, type InstalledApp } from "./apps";
+import { clearLazyCache } from "./lazy-cache";
+import { call } from "../api/rpc-client";
+import { METHOD } from "../api/rpc-methods";
 
 export interface BootInfo {
   /** 后端基址（onion-server） */
@@ -56,10 +59,10 @@ export async function fetchInstalledManifests(): Promise<AppManifest[]> {
 }
 
 /** 健康检查：边车可达性只作展示，失败不阻断装配尝试 */
-async function probeBackend(base: string): Promise<{ ready: boolean; error?: string }> {
+async function probeBackend(): Promise<{ ready: boolean; error?: string }> {
   try {
-    const res = await fetch(`${base}/v1/health`, { cache: "no-store" });
-    if (!res.ok) return { ready: false, error: `HTTP ${res.status}` };
+    const health = await call<{ status?: string }>(METHOD.capability.HEALTH, {});
+    if (health.status !== "ok") return { ready: false, error: `status=${health.status ?? "unknown"}` };
     return { ready: true };
   } catch (e) {
     return { ready: false, error: e instanceof Error ? e.message : String(e) };
@@ -76,7 +79,7 @@ async function boot(manifests: AppManifest[]): Promise<void> {
 export async function discoverAndBoot(): Promise<void> {
   const base = await resolveBackendBase();
   setAgentBase(base); // App 仓库与 Agent 通道共用同一后端基址
-  const health = await probeBackend(base);
+  const health = await probeBackend();
   let manifests: AppManifest[] = [];
   try {
     manifests = await fetchInstalledManifests();
@@ -92,4 +95,75 @@ export async function discoverAndBoot(): Promise<void> {
 /** 安装完成后增量装配（不重启宿主）：登记表已由边车写入 */
 export async function loadInstalled(app: InstalledApp): Promise<void> {
   await registry.load(toManifest(app));
+}
+
+/** 对比两份清单是否实质不同（忽略 baseUrl / enabled 等宿主附加字段）。
+ *  用于检测 overwrite 安装带来的版本 / 贡献变化。 */
+function manifestDiffers(a: AppManifest, b: AppManifest): boolean {
+  const { baseUrl: _a, enabled: _ea, ...restA } = a;
+  const { baseUrl: _b, enabled: _eb, ...restB } = b;
+  return JSON.stringify(restA) !== JSON.stringify(restB);
+}
+
+/** 外部安装同步：Agent 经 REST 安装 / 启停 / 卸载后，运行中的宿主增量对齐
+ *  边车登记表（`discoverAndBoot` 只在启动跑一次，无法感知外部变更）。
+ *  - 登记表消失（被卸载）→ unload + 清 lazy 缓存；
+ *  - 新登记 → enabled 加载 / disabled suspended 占位；
+ *  - suspended / failed 且仍启用 → 按当前清单（重）加载；
+ *  - 运行中被停用 → 卸载实例（恢复由下次 sync 的 load 分支完成）；
+ *  - 清单变化（overwrite 安装了新版本）→ reload。
+ *  返回是否发生变更（调用方可据此提示）。 */
+export async function syncInstalled(): Promise<boolean> {
+  let manifests: AppManifest[];
+  try {
+    manifests = await fetchInstalledManifests();
+  } catch (e) {
+    console.error("[apphost] 同步已安装 App 失败：", e);
+    return false;
+  }
+  const registered = new Map(manifests.map((m) => [m.id, m]));
+  let changed = false;
+
+  for (const rec of registry.listApps()) {
+    if (!registered.has(rec.manifest.id)) {
+      await registry.unload(rec.manifest.id);
+      clearLazyCache(rec.manifest.id);
+      changed = true;
+    }
+  }
+
+  await Promise.all(
+    manifests.map(async (m) => {
+      const rec = registry.getRecord(m.id);
+      if (rec?.status === "loading") return; // 进行中的装配不打断
+      if (!rec) {
+        if (m.enabled === false) registry.registerSuspended(m);
+        else await registry.load(m);
+        changed = true;
+        return;
+      }
+      if (m.enabled === false) {
+        if (rec.status === "active") {
+          await registry.unload(m.id);
+          clearLazyCache(m.id);
+          changed = true;
+        }
+        return;
+      }
+      if (rec.status !== "active") {
+        // suspended / failed：按当前清单（重）加载
+        if (manifestDiffers(rec.manifest, m)) clearLazyCache(m.id);
+        await registry.load(m);
+        changed = true;
+        return;
+      }
+      if (manifestDiffers(rec.manifest, m)) {
+        clearLazyCache(m.id);
+        await registry.reload(m);
+        changed = true;
+      }
+    }),
+  );
+  if (changed) registry.poke();
+  return changed;
 }

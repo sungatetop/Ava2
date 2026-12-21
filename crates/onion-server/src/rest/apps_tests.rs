@@ -1,7 +1,8 @@
 //! apps 模块单元测试（经 `#[path]` 挂载为兄弟测试模块）。
 //!
 //! 覆盖 `seed_default_apps`：首次启动种子安装复制内置 App 并登记、
-//! 非 App 目录跳过、已有登记表时不覆盖（用户卸载优先）。
+//! 非 App 目录跳过、已有登记表时补装缺失的内置 App 且不覆盖既有登记
+//! （用户卸载优先）。
 
 use std::fs;
 use std::path::PathBuf;
@@ -88,6 +89,47 @@ fn seed_does_not_touch_existing_registry() {
     assert!(!target.join("chatapp").exists(), "用户卸载的 App 不得被种子恢复");
     let after: InstallState = serde_json::from_str(&fs::read_to_string(target.join("state.json")).unwrap()).unwrap();
     assert!(!after.apps["chatapp"].enabled);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn seed_tops_up_new_bundled_app_after_upgrade() {
+    // 升级补装：登记表已存在（老版本只装过 chatapp），内置目录新增 app-devkit
+    // → 补装并登记 enabled；既有登记条目（chatapp）不受影响，目录不会被恢复。
+    let tmp = std::env::temp_dir().join(format!("ava2_apps_seed_3_{}", std::process::id()));
+    let bundled = tmp.join("bundled");
+    let apps_dir = tmp.join("apps");
+    fs::create_dir_all(&bundled).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+    make_app(&bundled, "chatapp", "对话");
+    make_app(&bundled, "app-devkit", "App 开发套件");
+
+    let target = apps_dir;
+    fs::write(
+        target.join("state.json"),
+        r#"{"apps":{"chatapp":{"enabled":true,"installed_at_ms":1}}}"#,
+    )
+    .unwrap();
+
+    seed_default_apps(&target, Some(&bundled)).unwrap();
+
+    assert!(
+        target.join("app-devkit").join("main.js").is_file(),
+        "新增内置 App 未补装"
+    );
+    let after: InstallState =
+        serde_json::from_str(&fs::read_to_string(target.join("state.json")).unwrap()).unwrap();
+    assert_eq!(after.apps.len(), 2, "登记表应恰好补装 1 个新 App");
+    assert!(after.apps["app-devkit"].enabled);
+    assert_eq!(
+        after.apps["chatapp"].installed_at_ms, 1,
+        "既有登记条目不受影响"
+    );
+    assert!(
+        !target.join("chatapp").exists(),
+        "已登记但目录缺失的 App 不会被种子恢复"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

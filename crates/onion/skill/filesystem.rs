@@ -13,7 +13,8 @@
 //!   `.dsh/skills`(130，dsh 兼容) → `.agents/skills`(200，codex / 开放标准兼容)；
 //! - user：`<ONION_HOME>/skills`(400) → `~/.claude/skills`(410) →
 //!   `~/.dsh/skills`(430) → `~/.agents/skills`(500)。
-//! 不做 chokidar 文件监听，底层变更由宿主调 `registry.refresh()` 触发。
+//! 底层变更由 [`super::watcher::SkillWatcher`] 轮询指纹自动触发
+//! `registry.refresh()`（`ONION_SKILL_WATCH_INTERVAL_MS`，0 = 关闭）。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -263,7 +264,7 @@ pub fn discover_root(
         let skill_name = parsed.name;
         candidates.push(SkillCandidate {
             path: Some(locator.clone()),
-            name: skill_name.clone(),
+            name: skill_name,
             description: parsed.description,
             when_to_use: parsed.when_to_use,
             invocation: parsed.invocation,
@@ -273,7 +274,6 @@ pub fn discover_root(
             rank,
             locator: Some(locator),
         });
-        let _ = skill_name;
     }
     candidates
 }

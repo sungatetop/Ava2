@@ -73,7 +73,7 @@ fn split_lines(text: &str) -> Vec<String> {
 /// 工具卡片：标题行 + 展开输出（缩进）/ 折叠统计行 + 状态。
 ///
 /// 呈现（对齐 opencode 工具行）：
-/// - 折叠：`└ Done (ctrl+o to expand)`（输出折叠，Ctrl+E 展开）
+/// - 折叠：`└ Done (ctrl+e to expand)`（输出折叠，Ctrl+E 展开）
 /// - 展开：输出行 3 格缩进（对齐 opencode 折叠子树缩进）
 pub fn render_tool_card(
     name: &str,

@@ -388,8 +388,8 @@ hostApi≥2 支持五类贡献，彼此独立可组合；skills / mcpServers / h
 
 调试要点：
 
-- 端口：web-ui 默认 `9800`（桌面端由壳动态分配，经 `backend_base` 注入）；App 一律走 `ctx.agent`，禁止自行判断运行环境。
-- 安装后宿主增量装配，**无需重启**；在 `http://localhost:1420/` 观察导航 / 主区 / 画布。
+- 端口：读环境变量 `ONION_SERVER_PORT`（缺省 `9800`；App 内一律走 `ctx.agent` / `backend_base`，禁止自行判断运行环境）。
+- 安装后宿主增量装配，**无需重启**；提示用户在 App 管理（我的应用）面板点「刷新」即可看到并打开新装的 App。
 - **改代码必 bump version**（ESM 按 URL 缓存，`?v=` 破缓存）。
 - 失败可见：清单非法 / setup 抛错 / 越权注入 → App 进入 `failed`（App 管理面板展示原因），不影响其他 App。
 - CORS：浏览器形态需边车 `ONION_SERVER_CORS_ORIGINS` 包含 web-ui 源。

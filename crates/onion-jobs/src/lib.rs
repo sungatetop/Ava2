@@ -9,7 +9,7 @@ mod registry;
 mod types;
 
 pub use output::OutputRing;
-pub use registry::JobRegistry;
+pub use registry::{JobRegistry, SettledEvent, WaitGuard, OUTPUT_TAIL_LIMIT};
 pub use types::{JobId, JobKind, JobOutcome, JobSpec, JobStatus, JobView, KillResult, SessionId};
 
 #[cfg(test)]

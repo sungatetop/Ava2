@@ -1,30 +1,44 @@
-//! onion demo 入口：装配 Runtime + 6 个 listener + 终端交互。
+//! onion CLI 入口：交互式 REPL / 无头执行（`--print`）/ RPC server（`--stdio`）。
 //!
-//! 会话装配经 `onion::assemble` 共享单元（onion-cli 与 onion-tui 同源，不漂移）。
+//! 会话装配经 `onion-runtime` 共享单元（所有入口同源，不漂移）。
 //!
-//! 交互命令：
+//! 交互命令（单一目录 `onion::command`，与 TUI / 边车命令表同源；别名与中文
+//! 拼写由目录统一归一）：
 //! - 普通文本：闲时直达开轮，忙时 followup 排队（一条排队消息 = 一轮）
-//! - `/steer <msg>`  运行中引导（next-step 分区 + 唤醒）
-//! - `/inject <msg>`  不唤醒注入（next-step 分区）
-//! - `/followup <msg>`  显式排队成轮
-//! - `/compact`  请求上下文压缩：忙时下一 step 准入前执行，空闲时直接执行压缩事务
-//! - `/agent [id]`  切换 Agent（coding / work / 自定义预设）：执行侧立即生效，装配侧下一轮生效
-//! - `/model [id]`  模型目标切换：带参校验目录切换（写回 settings + 记 model_selection）；无参列出模型目录
-//! - `/approve` / `/deny`  审批复决（沙箱允许集外的升级操作执行前挂起等待）
-//! - `/answer <id> <选项编号/标签或文本>`  ask_user_question 问询答复；单问题可省略 id 直接 `/answer <编号/文本>`
-//! - `/exit`  优雅退出（SessionEnd）
+//! - host 业务命令：`/compact` `/goal` `/plan` `/permission` `/feedback`
+//! - 客户端命令：`/steer` `/inject` `/followup` `/agent` `/model`
+//!   `/approve` `/deny` `/answer` `/new` `/resume` `/exit`
+//! - REPL 不提供的客户端命令（`/provider` `/status`）由 TUI / Web 承担，输入即回执
 
-use onion::assemble::{build_approval_config, assemble_runtime, FrontDoor};
+mod acp;
+mod budget;
+mod cli;
+mod completion;
+mod connect;
+mod doctor;
+mod dump;
+mod headless;
+mod input;
+mod interrupt;
+mod mcp;
+mod output;
+mod resume;
+mod review;
+mod skills;
+mod stdio;
+mod turn;
+
+use clap::Parser;
+use cli::{Cli, Command};
+use onion_runtime::assemble::{build_approval_config, assemble_runtime, FrontDoor};
 use onion::ask_user::types::{AskUserAnswer, AskUserAnswerItem, AskUserQuestion};
-use onion::config::Config;
 use onion::goal::driver::GoalRoundDriver;
 use onion::goal::service::GoalService;
 use onion::inbox::Inbox;
-use onion::kernel::TurnReport;
 use onion::listeners::ApprovalRequest;
-use onion::plan::service::PlanMode;
 use onion::runtime::Runtime;
 use onion::types::{AgentMessage, ContentBlock, MessageSource, Role};
+use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
@@ -34,6 +48,12 @@ enum Switch {
     New,
     Resume(String),
 }
+
+/// REPL 未提供的前端专属命令（交互表单 / 状态面板只在 TUI / Web 提供）。
+///
+/// 这不是第二份命令目录：命令名、别名、用法仍以 `onion::command` 为唯一来源，
+/// 这里只标注「本宿主未实现」，避免横幅谎报能力、也避免输入后静默投给模型。
+const REPL_UNSUPPORTED: [&str; 2] = ["provider", "status"];
 
 /// 在飞 ask_user 问询的宿主侧状态：一次性答复句柄 + 待答问题 + 已答项 +
 /// timed 元数据（call_id / timeout）+ 注入锚点（迟到答复转为 user 消息注入）。
@@ -49,28 +69,100 @@ struct PendingAskUser {
     inbox: Arc<Inbox>,
 }
 
+/// 运维子命令分发：返回进程退出码。
+///
+/// 工作目录与数据根沿用与运行模式同一套解析（`--cwd` / `ONION_HOME`），
+/// 保证「CLI 看到的配置」与「运行时装配看到的配置」是同一份。
+async fn run_command(command: &Command, run_args: &cli::RunArgs) -> i32 {
+    let root = match headless::resolve_root(run_args) {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return cli::exit_code::BAD_ARGS;
+        }
+    };
+    let data_home = onion::paths::data_home();
+    match command {
+        Command::Config(args) => dump::run(&args.action, run_args),
+        Command::Mcp(args) => mcp::run(&args.action, &root, &data_home, None),
+        Command::Skills(args) => skills::run(&args.action, &root),
+        Command::Completion(args) => completion::run(args),
+        Command::Doctor(args) => {
+            let config = headless::build_config(run_args);
+            doctor::run(args, &data_home, &config)
+        }
+        Command::Review(args) => review::run(args, &root).await,
+    }
+}
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let config = Config::from_env();
+    let cli = Cli::parse();
+    // 运维子命令：只做该动作并退出，不启动任何运行模式。
+    if let Some(command) = &cli.command {
+        std::process::exit(run_command(command, &cli.run).await);
+    }
+    let cli = cli.run;
+    // 权限预设入口校验：拼错的档位不做静默回退（否则 `read-only` 之类会
+    // 悄悄变成 workspace-write，属降级提权）。
+    if let Err(error) = headless::validate_permission(&cli) {
+        eprintln!("error: {error}");
+        std::process::exit(cli::exit_code::BAD_ARGS);
+    }
+    // `--add-dir`：非绝对路径 / 非目录直接报错（不静默忽略，避免可写边界与预期不符）。
+    if let Err(error) = headless::resolve_add_dirs(&cli) {
+        eprintln!("error: {error}");
+        std::process::exit(cli::exit_code::BAD_ARGS);
+    }
+    // `--append-system-prompt-file`：文件不可读直接报错（不静默忽略）。
+    if let Err(error) = headless::resolve_append_system_prompt(&cli) {
+        eprintln!("error: {error}");
+        std::process::exit(cli::exit_code::BAD_ARGS);
+    }
+    // 无头模式：跑完一轮打印结果并退出（不进入 REPL）。
+    if cli.print {
+        std::process::exit(headless::run(&cli).await);
+    }
+    // RPC server 模式：stdin/stdout NDJSON JSON-RPC（复用统一装配与协议层）。
+    if let Some(mode) = cli.stdio {
+        std::process::exit(stdio::run(&cli, mode).await);
+    }
+    // RPC client 模式：连远端 server 干活（与 --print 共享输出/退出码约定）。
+    if cli.connect.is_some() {
+        std::process::exit(connect::run(&cli).await);
+    }
+
+    // 交互模式同样消费 CLI 参数（此前 REPL 只用 `Config::from_env()`，
+    // `--model` / `--agent` / `--permission` / `--cwd` / `PROMPT` 全部静默失效）。
+    let config = headless::build_config(&cli);
+    let root = match headless::resolve_root(&cli) {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(cli::exit_code::BAD_ARGS);
+        }
+    };
     println!("onion demo — model={} base={}", config.model, config.base_url);
-    println!("命令：");
-    println!("  /exit 退出");
-    println!("  /new 新会话");
-    println!("  /resume [id] 恢复会话");
-    println!("  /steer <msg> 中途引导");
-    println!("  /inject <msg> 不唤醒注入");
-    println!("  /followup <msg> 排队成轮");
-    println!("  /compact 请求压缩");
-    println!("  /agent [id] 切换 Agent");
-    println!("  /approve|/deny 审批复决");
-    println!("  /goal [objective|pause|resume|complete|clear] 目标管理");
-    println!("  /plan [off|<msg>] 计划模式");
-    let root = std::env::current_dir()?;
+    // 命令清单与解析共用单一目录 `onion::command`（不再手写第二份列表）。
+    println!("命令（单一目录 onion::command）：");
+    for spec in onion::command::COMMANDS
+        .iter()
+        .filter(|spec| !REPL_UNSUPPORTED.contains(&spec.name))
+    {
+        println!("  {:<22}{}", spec.usage, spec.summary);
+    }
+    println!("  其它：{} 由 TUI / Web 端提供", REPL_UNSUPPORTED.join(" / "));
     // 会话目录经 paths 模块解析（ONION_HOME → ~/.onion，按项目 cwd 隔离），
     // 不落工作空间——布局为 `<root>/sessions/<normalized-cwd>/<id>/session.vN.jsonl`。
     let log_dir = onion::paths::sessions_dir(&onion::paths::data_home(), &root);
 
-    // stdin 转发进 async 通道（进程级：会话切换不重建读取线程）
+    // stdin 转发进 async 通道（进程级：会话切换不重建读取线程）。
+    //
+    // 人工输入（stdin 是终端）追加进内核历史 `history.jsonl`，与 TUI 共享同一份
+    // 记录——REPL 不做行编辑（那是 TUI 的职责：多行 / Tab 补全 / Ctrl+R 搜索），
+    // 但历史资产跨前端通用，在 TUI 里可检索到 REPL 敲过的内容。
+    let history_path = onion::paths::history_file(&onion::paths::data_home());
+    let record_history = std::io::stdin().is_terminal();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -82,7 +174,13 @@ async fn main() -> std::io::Result<()> {
                     // Windows 管道/重定向输入可能携带 UTF-8 BOM（U+FEFF），
                     // 剥离后再识别斜杠命令，避免 "/mode" 被误判为普通消息。
                     let line = line.trim_start_matches('\u{FEFF}').trim().to_string();
-                    if !line.is_empty() && tx.send(line).is_err() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if record_history {
+                        let _ = onion::history::History::append(&history_path, &line);
+                    }
+                    if tx.send(line).is_err() {
                         break;
                     }
                 }
@@ -93,7 +191,35 @@ async fn main() -> std::io::Result<()> {
 
     // 外层会话循环：/new 或 /resume 切换会话 = 整体重建装配
     //（先收尾当前会话，再经完整启动路径恢复目标会话）。
-    let mut next_session: Option<String> = None; // None = 新会话
+    // 恢复目标解析（`--continue` / `--resume[=ID]` / `--fork-session` 归一）；
+    // REPL 是交互式前端，`--resume` 无值时提供选择器。
+    let mut next_session: Option<String> = match resume::resolve(&cli, &root, true) {
+        Ok(resume) => resume, // None = 新会话
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(cli::exit_code::BAD_ARGS);
+        }
+    };
+    // 位置参数 PROMPT：仅首个会话作为首条消息投递（切换会话不再重复）。
+    // REPL 只处理显式 `-`（读 stdin）；隐式读 stdin 会吞掉管道输入的命令行，
+    // 故非 TTY 且无 PROMPT 时 REPL 仍按「无首条消息」启动。
+    let mut first_prompt = match cli.prompt.as_deref() {
+        Some("-") => headless::resolve_prompt(&cli).ok(),
+        Some(prompt) => Some(prompt.to_string()),
+        None => None,
+    };
+    // `--image`：随首条消息投递的图片块（仅首个会话；路径非法直接退出，
+    // 不静默丢弃附件——否则模型看到的输入与用户意图不符）。
+    let mut first_images = match onion::sandbox::Sandbox::new(root.clone())
+        .read_images(&cli.image)
+        .await
+    {
+        Ok(images) => Some(images),
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(cli::exit_code::BAD_ARGS);
+        }
+    };
     'sessions: loop {
         let mut a = assemble_runtime(&root, &config, next_session.as_deref(), FrontDoor::Cli)?;
         for note in &a.notes {
@@ -103,6 +229,20 @@ async fn main() -> std::io::Result<()> {
             "会话：{}（/resume 列出历史，/resume <id> 恢复）",
             a.runtime.session().session_id()
         );
+        // 首条消息落 inbox（空闲时由下面的 kick 分支开轮）；仅首个会话生效，
+        // 切换会话不重复投递 prompt 与附件。
+        let images = first_images.take().unwrap_or_default();
+        if let Some(prompt) = first_prompt.take() {
+            let _ = a
+                .runtime
+                .inbox()
+                .followup(AgentMessage::user_with_images(prompt, images));
+        } else if !images.is_empty() {
+            let _ = a
+                .runtime
+                .inbox()
+                .followup(AgentMessage::user_with_images(String::new(), images));
+        }
         // 在飞审批的一次性答复句柄：同一时刻至多一个（内核串行保证）；
         // 会话退出前 drop → 等待端 recv Err → fail-closed 拒绝。
         let mut pending_approval: Option<oneshot::Sender<onion::approval::ApprovalDecision>> = None;
@@ -136,6 +276,45 @@ async fn main() -> std::io::Result<()> {
                     let _ = a.runtime.end("stdin eof").await;
                     break 'sessions;
                 };
+                // 单一命令目录（`onion::command`）：别名 / 中文拼写归一为规范名
+                // 与规范参数串，后续分支只认规范写法；解析不到则原样按消息处理。
+                let line = match onion::command::parse(&line) {
+                    Some(invocation) if invocation.args.is_empty() => {
+                        format!("/{}", invocation.spec.name)
+                    }
+                    Some(invocation) => {
+                        format!("/{} {}", invocation.spec.name, invocation.args)
+                    }
+                    None => line,
+                };
+                // 行首 `!`：本地直通命令，只回显结果、不进模型上下文、不开轮
+                //（对齐 Claude Code 的 `!` 语义；与 TUI 共用内核 `input_prefix`）。
+                if let Some(bang) = onion::input_prefix::Bang::parse(&line) {
+                    let cwd = a.session_cwd.current();
+                    match onion::input_prefix::run_bang(
+                        &a.shell_executor,
+                        onion::shell_exec::ShellDialect::native(),
+                        &bang,
+                        Some(cwd.as_path()),
+                        None,
+                        onion::CancellationToken::new(),
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            println!("$ {}", outcome.command);
+                            print!("{}", outcome.output);
+                            if !outcome.output.ends_with('\n') {
+                                println!();
+                            }
+                            if !outcome.is_success() {
+                                println!("{}", outcome.status_line());
+                            }
+                        }
+                        Err(error) => println!("（命令启动失败：{error}）"),
+                    }
+                    continue;
+                }
                 if line == "/exit" || line == "exit" {
                     drop(pending_approval.take());
                     drop(pending_plan_review.take());
@@ -246,9 +425,25 @@ async fn main() -> std::io::Result<()> {
                         continue;
                     }
                     let mut guard = a.approval_config.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *guard = build_approval_config(preset_name, &a.reviewer_llm, &a.reviewer_model);
+                    // 切换预设只改沙箱档位；`--approval-policy` 是独立轴，切换后仍生效。
+                    *guard = build_approval_config(preset_name, &a.reviewer_llm, &a.reviewer_model)
+                        .with_policy(config.approval_policy);
                     drop(guard);
                     println!("（已切换审批预设 → {preset_name}：沙箱允许集与审批策略即时生效）");
+                    continue;
+                }
+                if line == "/feedback" || line.starts_with("/feedback ") {
+                    // log-only：只记一条反馈事件，不触发模型工作（与边车 `/feedback` 同语义）。
+                    let text = line.strip_prefix("/feedback").unwrap_or_default().trim();
+                    if text.is_empty() {
+                        println!("需要反馈内容。用法：/feedback <文本>");
+                    } else {
+                        a.runtime.session().append(onion::session::SessionEvent::FeedbackRecord {
+                            text: Some(text.to_string()),
+                            category: None,
+                        });
+                        println!("（已记录反馈）");
+                    }
                     continue;
                 }
                 if line == "/model" || line.starts_with("/model ") {
@@ -296,7 +491,7 @@ async fn main() -> std::io::Result<()> {
                     a.runtime.session().append(onion::session::SessionEvent::ModelSelection {
                         model: target.model.clone(),
                         base_url: target.base_url.clone(),
-                        effort: target.effort.clone(),
+                        effort: target.effort,
                     });
                     println!("（已切换模型目标 → {label}，下一个请求生效）");
                     continue;
@@ -390,7 +585,7 @@ async fn main() -> std::io::Result<()> {
                             .collect()
                     } else {
                         // 无选项：整段作为自定义答复。
-                        vec![value.to_string()]
+                        vec![value]
                     };
                     answered.push(AskUserAnswerItem { id: qid.to_string(), selected, custom: None });
                     questions.retain(|q| q.id != qid);
@@ -469,6 +664,7 @@ async fn main() -> std::io::Result<()> {
                     } else {
                         // 空闲直驱：无 pre_step 窗口，main 直接执行压缩事务
                         //（串行 await，避免与开轮并发破坏 bracket 原子性）。
+                        // 事务结果经 durable compaction_* 事件由 EchoObserver 回显。
                         a.compaction_listener.compact_now(&a.runtime.session()).await;
                     }
                     continue;
@@ -480,18 +676,163 @@ async fn main() -> std::io::Result<()> {
                 if line == "/plan" || line.starts_with("/plan ") {
                     if let Some(command) = onion::plan::commands::parse_plan_command(&line) {
                         // run_plan_command 只做 plan 模式切换 + 附带消息 push inbox；
-                        // 空闲时由 kick 分支开轮。
+                        // 空闲时由 kick 分支开轮。切换结果由宿主回显（内核库不打印）。
                         if let Some(msg) = onion::plan::commands::run_plan_command(&a.plan_mode, &a.busy, command) {
                             if a.runtime.inbox().followup(AgentMessage::user(msg)).is_err() {
                                 println!("（plan 附带消息入 inbox 失败）");
                             }
                         }
+                        if a.plan_mode.pending().is_some() {
+                            println!("（已在轮内切换 plan 模式，将在下一 step 边界生效）");
+                        } else if a.plan_mode.active() {
+                            println!("（已进入 plan 模式：产出计划后用 exit_plan_mode 提交审批）");
+                        } else {
+                            println!("（已退出 plan 模式）");
+                        }
                     }
                     continue;
                 }
-                // 普通消息：统一经 inbox 投递 + 唤醒（followup），
-                // 空闲时由主循环 select 的 kick 分支自动开轮。
-                let _ = a.runtime.inbox().followup(AgentMessage::user(line));
+                if line == "/usage" {
+                    // 本地只读视图：聚合 durable 日志里已有的 usage 块，
+                    // 不发起模型请求、不落新事件（与主流 CLI 的 /usage 同语义）。
+                    let summary = onion::usage::summarize(&a.runtime.session().snapshot());
+                    for text in summary.render(a.context_window_tokens).lines() {
+                        println!("{text}");
+                    }
+                    continue;
+                }
+                if line == "/diff" {
+                    // 展示层：diff 由 git 计算（与 Claude Code / Codex 同思路），
+                    // 宿主只渲染。非 git 仓库明确报错，不伪装成「无改动」。
+                    let cwd = a.session_cwd.current();
+                    match onion::diff::collect(&cwd).await {
+                        Ok(report) => {
+                            for text in report.render(onion::diff::MAX_DIFF_CHARS).lines() {
+                                println!("{text}");
+                            }
+                        }
+                        Err(error) => println!("（{error}）"),
+                    }
+                    continue;
+                }
+                if line == "/export" || line.starts_with("/export ") {
+                    // 导出是旁路动作：数据源是 durable 日志（不是内存渲染缓存），
+                    // 目标文件已存在时拒绝覆盖（与 Codex 的 persist_noclobber 同目的）。
+                    let session = a.runtime.session();
+                    let events = session.snapshot();
+                    let cwd = a.session_cwd.current();
+                    let requested = line.strip_prefix("/export").unwrap_or_default().trim();
+                    let target = if requested.is_empty() {
+                        cwd.join(onion::export::default_filename(
+                            &events,
+                            onion::session::epoch_millis(),
+                        ))
+                    } else {
+                        onion::export::resolve_target(&cwd, requested)
+                    };
+                    let markdown = onion::export::render_markdown(&events, session.session_id());
+                    match onion::export::write_new(&target, &markdown) {
+                        Ok(()) => println!("（已导出到 {}）", target.display()),
+                        Err(error) => println!("（导出失败：{error}）"),
+                    }
+                    continue;
+                }
+                if line == "/init" {
+                    // 与 Codex / Claude Code 同做法：不是模板生成器，而是把 prompt
+                    // 交给模型读仓库后写 AGENTS.md。本地只判定「是否已存在」，
+                    // 让「已存在不覆盖」成为确定性分支，不依赖模型自觉。
+                    let cwd = a.session_cwd.current();
+                    let (path, target) = onion::init::resolve(&cwd);
+                    println!(
+                        "（{}：{}）",
+                        match target {
+                            onion::init::InitTarget::Missing => "将创建",
+                            onion::init::InitTarget::Exists => "已存在，仅提改进建议",
+                        },
+                        path.display()
+                    );
+                    let _ = a
+                        .runtime
+                        .inbox()
+                        .followup(AgentMessage::user(onion::init::prompt(target)));
+                    if a.busy.load(Ordering::SeqCst) {
+                        println!("（busy，已 followup 排队）");
+                    } else {
+                        println!("（已 followup 排队，kick 将自动开轮）");
+                    }
+                    continue;
+                }
+                if line == "/memory" || line.starts_with("/memory ") {
+                    // 查看 / 打开既有记忆文件（与 Claude Code 的 /memory 同语义）：
+                    // 不新建记忆体系，写入由模型经 memory 工具完成。
+                    let cwd = a.session_cwd.current();
+                    let arg = line.strip_prefix("/memory").unwrap_or_default().trim();
+                    match onion::memory_cmd::overview(&cwd) {
+                        Ok(view) => {
+                            if arg.is_empty() {
+                                for text in view.render().lines() {
+                                    println!("{text}");
+                                }
+                                continue;
+                            }
+                            match onion::memory_cmd::resolve_target(&view, arg) {
+                                Some(path) => {
+                                    let path = path.to_path_buf();
+                                    match onion::memory_cmd::editor_command() {
+                                        Some(editor) => {
+                                            // 编辑器是交互式前台进程：spawn 后不等待，
+                                            // 避免阻塞 REPL 的 select 循环。
+                                            match std::process::Command::new(&editor)
+                                                .arg(&path)
+                                                .spawn()
+                                            {
+                                                Ok(_) => println!(
+                                                    "（已用 {editor} 打开 {}）",
+                                                    path.display()
+                                                ),
+                                                Err(error) => println!(
+                                                    "（打开失败：{error}；文件路径：{}）",
+                                                    path.display()
+                                                ),
+                                            }
+                                        }
+                                        None => println!(
+                                            "（未配置 $VISUAL / $EDITOR；文件路径：{}）",
+                                            path.display()
+                                        ),
+                                    }
+                                }
+                                None => println!("（无此记忆文件：{arg}；/memory 列出全部）"),
+                            }
+                        }
+                        Err(error) => println!("（读取记忆失败：{error}）"),
+                    }
+                    continue;
+                }
+                // 走到这里说明没有任何分支消费该输入：若它仍是目录内已注册命令，
+                // 说明本宿主未实现（前端能力差异），明确回执而非静默投给模型。
+                if let Some(spec) = line
+                    .strip_prefix('/')
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(onion::command::find)
+                {
+                    println!("（{} 由其它前端提供，当前 REPL 未实现）", spec.usage);
+                    continue;
+                }
+                // 未注册的斜杠输入：按未知命令回执（路径样输入仍按普通消息发送）。
+                if let Some(token) = onion::command::unknown_token(&line) {
+                    println!("（未知命令 /{token}；启动横幅列出了全部可用命令）");
+                    continue;
+                }
+                // 普通消息：先内联行内 `@path` 提及（与 TUI 共用内核实现），
+                // 再统一经 inbox 投递 + 唤醒（followup），空闲时由主循环 select
+                // 的 kick 分支自动开轮。
+                let sandbox = onion::sandbox::Sandbox::with_cwd(a.session_cwd.clone());
+                let raws = onion::input_prefix::scan_mentions(&line);
+                let mentions = onion::input_prefix::resolve_mentions(&sandbox, &raws);
+                let message =
+                    onion::input_prefix::inline_mentions(&sandbox, &line, &mentions).await;
+                let _ = a.runtime.inbox().followup(message);
                 if a.busy.load(Ordering::SeqCst) {
                     println!("（busy，已 followup 排队）");
                 } else {
@@ -569,9 +910,26 @@ async fn main() -> std::io::Result<()> {
             // 的续跑逻辑接管（活跃 driver 自己 claim 队列）。
             _ = inbox.notified() => {
                 if !a.busy.load(Ordering::SeqCst) && inbox.has_pending() {
-                    spawn_turn(a.runtime.clone(), a.done_tx.clone(),
-                               a.busy.clone(), a.goal_driver.clone(), a.plan_mode.clone());
+                    turn::spawn_turn(a.runtime.clone(), a.done_tx.clone(),
+                               a.busy.clone(), a.goal_driver.clone(), a.plan_mode.clone(),
+                               turn::Reporter::Stdout);
                 }
+            }
+            // SIGINT：忙时只中断当前轮（不退出 REPL），闲时优雅收尾并显式以 130 退出。
+            _ = crate::interrupt::wait() => {
+                if a.busy.load(Ordering::SeqCst) {
+                    a.runtime.cancel_handle().cancel();
+                    println!("（已请求中断当前轮）");
+                    continue;
+                }
+                drop(pending_approval.take());
+                drop(pending_plan_review.take());
+                drop(pending_ask_user.take());
+                if let Some(cancel) = &a.hook_cancel {
+                    cancel.cancel();
+                }
+                let _ = a.runtime.end("sigint").await;
+                std::process::exit(cli::exit_code::INTERRUPTED);
             }
         }
         }
@@ -601,109 +959,25 @@ fn start_goal_round(
         return;
     }
     goal_driver.service_enter();
-    let Some(message) = goal_driver.continuation_input() else {
+    let Some(continuation) = goal_driver.continuation_input() else {
         goal_driver.service_exit();
         println!("（无法启动 goal 轮：轮预算耗尽或目标相位非 active）");
         return;
     };
-    // 进入 inbox 前 CAS 预留 round；失败说明目标被并发变更，放弃本轮。
-    if goal_driver.record_round().is_err() {
+    // 进入 inbox 前 CAS 预留 round（attempt 身份 = 烘焙进消息的轮号）；
+    // 失败说明目标被并发变更，放弃本轮。
+    if goal_driver.record_round(continuation.round).is_err() {
         goal_driver.service_exit();
         println!("（目标已被并发变更，放弃启动本轮）");
         return;
     }
     // followup 进 inbox + 唤醒；kick 分支会以空轮消费。
-    if runtime.inbox().followup(message).is_err() {
+    if runtime.inbox().followup(continuation.message).is_err() {
         goal_driver.service_exit();
         println!("（goal 消息入 inbox 失败）");
         return;
     }
     println!("（goal 轮已入队，kick 将自动开轮）");
-}
-
-/// 常驻 kick 驱动（`kick()` → `while(turn())` 循环）：以空轮启动，
-/// 由 kernel 内部 `claim_open()`/`drain_next_step()` 消费 inbox 排队消息。
-/// 所有外部输入（普通消息、/goal、/plan、/steer、/followup）统一经 inbox
-/// 投递，由本驱动（或主循环 select 的 kick 分支）开轮，无任何带 input 直驱。
-fn spawn_turn(
-    runtime: Arc<Runtime>,
-    done: mpsc::UnboundedSender<TurnReport>,
-    busy: Arc<AtomicBool>,
-    goal_driver: Arc<GoalRoundDriver>,
-    plan_mode: Arc<PlanMode>,
-) {
-    busy.store(true, Ordering::SeqCst);
-    tokio::spawn(async move {
-        loop {
-            // Ok(None) = 无轮可开（空输入且无排队消息，正常空转）；
-            // Err = 状态机拒绝开轮（如恢复会话投影异常），必须给用户可见反馈，
-            // 否则 spawn 静默死亡、busy 悬挂为 true。
-            let report = match runtime.run(Vec::new()).await {
-                Ok(Some(report)) => report,
-                Ok(None) => break,
-                Err(error) => {
-                    println!("（turn 启动失败：{error}）");
-                    break;
-                }
-            };
-            // D2：轮因 max-tokens 结束（模型未收敛）→ disarm goal，停止自动续轮，
-            // 防止无限续轮（turn/end max-tokens → disarm）。
-            // 仅当 goal 原本 armed（处于活动 goal 续轮语境）才提示，避免误导性打印。
-            if matches!(report.reason, onion::kernel::TurnEndReason::MaxTokens)
-                && goal_driver.disarm()
-            {
-                println!("（goal 因 max-tokens 结束已 disarm，停止自动续轮）");
-            }
-            // 每轮边界：消费 open-turn 内挂起的 plan 模式切换（pre-step 追加）。
-            plan_mode.flush_pending();
-            let turn = report.turn;
-            if done.send(report).is_err() {
-                break;
-            }
-            if runtime.inbox().has_next_turn() {
-                println!("（next-turn 有排队消息，开新一轮 t{}）", turn + 1);
-                continue;
-            }
-            // 空闲唤醒自续：Stopping 窗口后到达的 steer
-            // 残留在 next-step，自续判据据此开新轮；inject 不置唤醒、不会触发。
-            if runtime.inbox().has_next_step() && runtime.inbox().take_wakeup() {
-                println!("（next-step 有引导消息，开新一轮 t{}）", turn + 1);
-                continue;
-            }
-            // goal 自动续轮：目标 active + armed +
-            // 无排队人类消息。续轮消息 followup 进 inbox（带 GoalRound source 锚点），
-            // 由下一轮 kernel claim 消费；CAS 预留（record_round）在 followup 前建立，
-            // 由 kernel pre-step 边界校验。
-            if goal_driver.should_continue() {
-                if let Some(message) = goal_driver.continuation_input() {
-                    println!("（goal 自动续轮，开新一轮 t{}）", turn + 1);
-                    goal_driver.service_enter();
-                    // followup 前 CAS 预留 round；失败说明目标已被并发变更（revision/
-                    // round 失配），放弃本轮，不向模型发送过期续轮。
-                    if goal_driver.record_round().is_err() {
-                        goal_driver.service_exit();
-                        break;
-                    }
-                    if runtime.inbox().followup(message).is_err() {
-                        goal_driver.service_exit();
-                        break;
-                    }
-                    continue;
-                }
-            }
-            break;
-        }
-        goal_driver.service_exit();
-        // Phase B（kick 收尾兜底）：
-        // 收敛（busy 复位）瞬间若 inbox 仍有排队消息（如竞态窗口内的 followup/steer），
-        // 再触发一次 kick，避免「队列有 pending 但无人开轮」的唤醒丢失。
-        if runtime.inbox().has_pending() {
-            busy.store(false, Ordering::SeqCst);
-            spawn_turn(runtime, done, busy, goal_driver, plan_mode);
-            return;
-        }
-        busy.store(false, Ordering::SeqCst);
-    });
 }
 
 /// `/goal` 命令分发：创建 / 状态迁移 / 查看。

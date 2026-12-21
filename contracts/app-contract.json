@@ -212,7 +212,7 @@
     }
   ],
   "ctx": {
-    "surfaces": ["manifest", "pageId", "slots", "events", "agent", "net", "storage", "registerSettingsPanel"],
+    "surfaces": ["manifest", "pageId", "slots", "events", "agent", "net", "storage", "registerSettingsPanel", "desktop"],
     "net": {
       "endpoint": "POST /v1/net/fetch",
       "request": "{ url, method?: \"GET\"|\"POST\", headers?, body?, encoding?: \"text\"|\"dataUrl\" }",
@@ -222,6 +222,16 @@
         "授权：manifest inject 声明 \"net\"；可选 net.allow 域白名单（缺省 = 全部 https 公网）。",
         "安全底线（服务端）：仅 https 公网（拒绝 localhost/私网/环回/链路本地/无点主机名）、重定向逐跳复检、方法仅 GET/POST、请求头白名单（accept/authorization/content-type/user-agent）、响应 ≤4MiB、超时 15s、上游状态码透传。",
         "越权 fail-loud：未声明能力面或域不在白名单时宿主直接抛错。"
+      ]
+    },
+    "desktop": {
+      "endpoint": "Tauri 原生桥（仅桌面端；浏览器端为 undefined）",
+      "methods": [
+        "pickFolder(): Promise<string | null> —— 原生「选择文件夹」系统对话框；用户取消时返回 null。"
+      ],
+      "rules": [
+        "可选能力面：App 须以 ctx.desktop?. 可选链消费，保证浏览器端同构（undefined 时降级为手动输入路径）。",
+        "仅暴露受控对话框，不开放任意文件系统读写；路径仅作为参数回传宿主自有 API（如 agent /v1 的工作区目录接口）。"
       ]
     },
     "notes": [
@@ -260,6 +270,7 @@
       "listAgents",
       "interrupt",
       "runCommand",
+      "meta",
       "compact",
       "getPending",
       "replyApproval",

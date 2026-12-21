@@ -222,3 +222,81 @@ fn non_whitelisted_pwsh_verbs_still_escalate() {
 fn unknown_command_escalates_fail_closed() {
     assert_eq!(classify_shell_command("some_unknown_binary --flag"), ToolRisk::Escalating);
 }
+
+#[test]
+fn network_variants_escalate_in_sandbox() {
+    // 网络分类器词表缺口回归（冒烟实测：三条重试均被判 via=sandbox 直通漏审）：
+    // `.exe` 后缀形态、PowerShell 赋值前缀、`Test-NetConnection` / `Test-Connection`。
+    // 网络命令是沙箱盲区（不做网络遏制），workspace-write 下必须前置审批。
+    for cmd in [
+        "curl.exe -I https://example.com",
+        "wget.exe https://example.com",
+        "$r = Invoke-WebRequest -Uri https://example.com -Method Head -UseBasicParsing",
+        "$r=Invoke-RestMethod https://example.com",
+        "$resp = irm https://example.com",
+        "$a = $b = curl.exe -sS https://example.com",
+        "Test-NetConnection -ComputerName example.com -Port 443",
+        "Test-Connection example.com",
+        "Test-NetConnection -ComputerName example.com -Port 443; \"curl retry:\"; curl.exe -sS https://example.com",
+        "npm.exe install react",
+        "npm.exe ci",
+    ] {
+        assert_eq!(classify_shell_risk(cmd, true), ToolRisk::Escalating, "cmd: {cmd}");
+    }
+    // 赋值剥离不误伤：非网络命令维持既有判定（未知首词沙箱内降级）。
+    assert_eq!(classify_shell_risk("$x = Get-Date", true), ToolRisk::WorkspaceWrite);
+    // `==` 是比较运算不是赋值：不剥离、不误升级。
+    assert_eq!(classify_shell_risk("$x == curl", true), ToolRisk::WorkspaceWrite);
+    // `.exe` 归一不破坏既有只读白名单（where.exe 双形式收录）。
+    assert_eq!(classify_shell_command("where.exe pwsh"), ToolRisk::ReadOnly);
+    assert_eq!(classify_shell_command("where pwsh"), ToolRisk::ReadOnly);
+}
+
+#[test]
+fn loopback_http_requests_are_exempt_from_escalation() {
+    // 冒烟实测：creator 闭环调 sidecar REST（安装/验证 App）触发 5 次人工复决。
+    // 回环目标是同一信任域（sidecar 自身），网络升级判定豁免（沙箱就位 → 放行）。
+    for cmd in [
+        "curl.exe -s http://127.0.0.1:9800/v1/apps",
+        "curl -X POST http://127.0.0.1:9800/v1/apps/install",
+        "curl.exe -s http://127.0.0.1:9800/v1/apps -o nul",
+        "curl \"http://127.0.0.1:9800/v1/apps\"",
+        "curl http://localhost:9800/v1/apps; Remove-Item .tmp.json -ErrorAction SilentlyContinue",
+        "$r = Invoke-RestMethod -Uri http://localhost:9800/v1/apps",
+        "$r=irm http://127.0.0.1:9800/v1/apps",
+        // 真实冒烟中的验证形态（含 if/else 脚本块与引号内 JSON 匹配式）。
+        "$out = curl.exe -s http://127.0.0.1:9800/v1/apps; if ($out -match '\"enabled\":true') { Write-Host FOUND } else { Write-Host MISSING }",
+        // IPv6 回环与 0.0.0.0 形态。
+        "curl http://[::1]:9800/v1/apps",
+        "curl http://0.0.0.0:9800/v1/apps",
+    ] {
+        assert_eq!(classify_shell_risk(cmd, true), ToolRisk::WorkspaceWrite, "cmd: {cmd}");
+    }
+}
+
+#[test]
+fn non_loopback_and_guarded_requests_still_escalate() {
+    // 豁免边界：外网 URL、回环与非回环混用、代理 / 重定向守卫、无 URL 网络命令。
+    for cmd in [
+        "curl.exe -s https://example.com/api",
+        "curl http://evil.example.com http://127.0.0.1:9800/",
+        "curl --data 'callback=http://evil.example.com' http://127.0.0.1:9800/submit",
+        "npm install react",
+        "ssh 127.0.0.1",
+        "curl -x http://proxy:8080 http://127.0.0.1:9800/v1/apps",
+        "curl --proxy evil:8080 http://127.0.0.1:9800/",
+        "curl --socks5-hostname evil:1080 http://127.0.0.1:9800/",
+        "curl --resolve evil.com:80:127.0.0.1 http://127.0.0.1:9800/",
+        "curl --connect-to evil.com:80:127.0.0.1:80 http://127.0.0.1:9800/",
+        "$r = Invoke-RestMethod -Proxy http://evil:8080 -Uri http://127.0.0.1:9800/v1/apps",
+        // body 内嵌非回环 URL 的保守误升级（fail-closed 方向）。
+        "curl http://127.0.0.1:9800/log --data 'url=http://evil.example.com'",
+    ] {
+        assert_eq!(classify_shell_risk(cmd, true), ToolRisk::Escalating, "cmd: {cmd}");
+    }
+    // 沙箱未就位时 fail-closed 优先：回环豁免不改变无遏制场景。
+    assert_eq!(
+        classify_shell_risk("curl http://127.0.0.1:9800/", false),
+        ToolRisk::Escalating
+    );
+}

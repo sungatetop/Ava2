@@ -58,3 +58,6 @@ crates/onion-sdk-client/.onion-demo/
 *.njsproj
 *.sln
 *.sw?
+
+# 本地临时验证脚本（同步/冒烟辅助，不入库）
+.tmp-verify/

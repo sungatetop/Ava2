@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use futures_util::{Stream, StreamExt, stream};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::context::RequestDraft;
@@ -151,6 +152,9 @@ pub struct OpenAiSseLlm {
     pub client: reqwest::Client,
     /// 运行期模型目标引用（None = 静态 base_url/api_key 模式）。
     pub target: Option<Arc<ModelTargetRef>>,
+    /// 是否下发 `prompt_cache_key`（稳定前缀 digest；缺省开启，
+    /// 不支持的供应商按未知字段忽略）。
+    pub cache_prefix_key: bool,
 }
 
 impl OpenAiSseLlm {
@@ -160,12 +164,19 @@ impl OpenAiSseLlm {
             api_key: api_key.into(),
             client: reqwest::Client::new(),
             target: None,
+            cache_prefix_key: true,
         }
     }
 
     /// 绑定运行期模型目标引用（/model 切换经它生效）。
     pub fn with_target(mut self, target: Arc<ModelTargetRef>) -> Self {
         self.target = Some(target);
+        self
+    }
+
+    /// 前缀缓存绑定开关（`prompt_cache_key` 下发）。
+    pub fn with_cache_prefix_key(mut self, cache_prefix_key: bool) -> Self {
+        self.cache_prefix_key = cache_prefix_key;
         self
     }
 
@@ -189,19 +200,26 @@ impl OpenAiSseLlm {
 impl LlmPort for OpenAiSseLlm {
     fn stream(&self, draft: &RequestDraft, cancel: CancellationToken) -> crate::waterfall::BoxFuture<LlmStream> {
         let (target, model) = self.resolve(&draft.model);
-        let draft = draft.clone();
         let client = self.client.clone();
         let (base_url, api_key) = match &target {
             Some(t) => (t.base_url.clone(), t.api_key.clone()),
             None => (self.base_url.clone(), self.api_key.clone()),
         };
         let effort = target.as_ref().and_then(|t| t.effort.clone());
+        // 前缀缓存绑定：本次请求的稳定前缀（工具表 + system + 除最新一条
+        // 消息外的全部消息）求 digest，供供应商命中前缀缓存。
+        let cache_key = if self.cache_prefix_key {
+            prefix_digest(draft, &model)
+        } else {
+            None
+        };
+        let payload = build_payload(draft, &model, effort.as_deref(), cache_key.as_deref());
         let url = format!("{base_url}/chat/completions");
         Box::pin(async move {
             let response = client
                 .post(&url)
                 .bearer_auth(&api_key)
-                .json(&build_payload(&draft, &model, effort.as_deref()))
+                .json(&payload)
                 .send()
                 .await;
             match response {
@@ -250,8 +268,14 @@ impl LlmPort for OpenAiSseLlm {
 }
 
 /// `RequestDraft` → OpenAI 线协议 payload（请求侧唯一转换点）。
-/// `model` 为解析后的目标模型；`effort` 可选 `reasoning_effort` 透传。
-fn build_payload(draft: &RequestDraft, model: &str, effort: Option<&str>) -> Value {
+/// `model` 为解析后的目标模型；`effort` 可选 `reasoning_effort` 透传；
+/// `cache_key` 为稳定前缀 digest（None = 不下发 `prompt_cache_key`）。
+fn build_payload(
+    draft: &RequestDraft,
+    model: &str,
+    effort: Option<&str>,
+    cache_key: Option<&str>,
+) -> Value {
     let mut messages: Vec<Value> = Vec::new();
     if let Some(system) = &draft.system {
         messages.push(json!({ "role": "system", "content": system }));
@@ -277,7 +301,42 @@ fn build_payload(draft: &RequestDraft, model: &str, effort: Option<&str>) -> Val
     if !draft.tools.is_empty() {
         payload["tools"] = Value::Array(draft.tools.iter().map(wire_tool).collect());
     }
+    if let Some(key) = cache_key {
+        payload["prompt_cache_key"] = json!(key);
+    }
+    // 结构化输出：宿主注入的 `response_format` 原样透传（内核不解析 schema）。
+    if let Some(format) = &draft.response_format {
+        payload["response_format"] = format.clone();
+    }
     payload
+}
+
+/// 稳定前缀 digest：模型 + 工具表 + system + 除最新一条消息外的全部消息
+/// （最新一条是本轮新输入，不属可复用前缀），经 sha256 取前 16 位十六进制。
+/// 前缀无历史消息时返回 None（首条消息无缓存可命中）。
+fn prefix_digest(draft: &RequestDraft, model: &str) -> Option<String> {
+    if draft.messages.len() < 2 && draft.system.is_none() && draft.tools.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(model.as_bytes());
+    if let Some(system) = &draft.system {
+        hasher.update(b"\x01");
+        hasher.update(system.as_bytes());
+    }
+    for tool in &draft.tools {
+        hasher.update(b"\x02");
+        hasher.update(wire_tool(tool).to_string().as_bytes());
+    }
+    let prefix_len = draft.messages.len().saturating_sub(1);
+    for message in &draft.messages[..prefix_len] {
+        if let Some(entry) = wire_message(message) {
+            hasher.update(b"\x03");
+            hasher.update(entry.to_string().as_bytes());
+        }
+    }
+    let digest = hasher.finalize();
+    Some(digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn wire_tool(tool: &ToolDefinition) -> Value {
@@ -626,16 +685,38 @@ fn final_blocks(accum: &SseAccum) -> Vec<ContentBlock> {
     blocks
 }
 
+/// 多形态用量归一：命中缓存读字段（OpenAI `prompt_tokens_details.cached_tokens`、
+/// DeepSeek `prompt_cache_hit_tokens`、Anthropic 兼容垫片 `cache_read_input_tokens`）
+/// 与缓存写字段（`cache_creation_input_tokens` / `cache_write_tokens`）。
+fn first_u64(value: &Value, pointers: &[&str]) -> u64 {
+    pointers
+        .iter()
+        .filter_map(|pointer| value.pointer(pointer).and_then(Value::as_u64))
+        .next()
+        .unwrap_or(0)
+}
+
 fn usage_from_json(value: Option<&Value>) -> Usage {
     let Some(value) = value else { return Usage::default() };
     Usage {
         input_tokens: value.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
         output_tokens: value.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
-        cache_read_tokens: value
-            .pointer("/prompt_tokens_details/cached_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        cache_write_tokens: 0,
+        cache_read_tokens: first_u64(
+            value,
+            &[
+                "/prompt_tokens_details/cached_tokens",
+                "/prompt_cache_hit_tokens",
+                "/cache_read_input_tokens",
+            ],
+        ),
+        cache_write_tokens: first_u64(
+            value,
+            &[
+                "/cache_creation_input_tokens",
+                "/prompt_tokens_details/cache_write_tokens",
+                "/cache_write_tokens",
+            ],
+        ),
     }
 }
 

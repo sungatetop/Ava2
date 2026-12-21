@@ -27,6 +27,8 @@ pub mod jobs;
 pub mod office;
 mod patch;
 mod patch_tool;
+mod persistent_shell;
+mod ptc;
 pub mod subagent;
 mod search;
 mod shell;
@@ -38,6 +40,8 @@ pub use edit::{EditTool, StrReplaceEditorTool};
 pub use glob_grep::{GlobTool, GrepTool};
 pub use office::{ConvertTool, RecalculateTool, RenderTool};
 pub use patch_tool::ApplyPatchTool;
+pub use persistent_shell::PersistentBashTool;
+pub use ptc::PtcTool;
 pub use jobs::{JobKillTool, JobListTool, JobOutputTool};
 pub use search::ToolSearchTool;
 pub use shell::{BashTool, PwshTool, SandboxEscalator};
@@ -84,6 +88,12 @@ pub trait ToolPort: Send + Sync {
     /// 典型：`exit_plan_mode`（plan-review 等待宿主复决）。
     fn blocking(&self) -> bool {
         false
+    }
+    /// per-tool 超时覆写：`Some(d)` 时以 `d` 替代注册表统一 `tool_timeout`
+    /// （长耗时工具如 office 转换、workflow 编排需要更宽预算；`None` = 用统一值）。
+    /// 对 `blocking()` 工具无效（阻断型恒无 deadline）。
+    fn timeout_override(&self) -> Option<Duration> {
+        None
     }
     /// 按调用内容分类风险等级（「按操作边界判定」而非整体工具名）：
     /// 缺省退回静态 [`Self::risk`]；需要按参数细分的工具（如 shell 读/写命令）
@@ -285,6 +295,8 @@ impl ToolRegistry {
         let call = call.clone();
         let cancel = cancel.clone();
         let run = tool.execute(call.clone(), cancel.clone());
+        // per-tool 超时覆写优先于注册表统一值（长耗时工具需要更宽预算）。
+        let timeout = tool.timeout_override().unwrap_or(timeout);
         // 阻断型工具不参与统一 tool_timeout（交互工具省略 timeoutMs 即
         // 无限阻塞，等待取消或宿主回填）；其余工具保留取消/超时治理。
         let outcome = if tool.blocking() {

@@ -3,8 +3,8 @@
 //! - reqwest 直连，无宿主浏览器、无 cookie/凭证（匿名公共抓取）；
 //! - 超时（`onion::config` 的 tool_timeout 由注册表统一包裹）与大小上限
 //!   （`fetchMaxOutputChars`，缺省 200000）；
-//! - content-type 分类 html / text；HTML 经轻量标签剥离为文本（教学子集：
-//!   非内容元素剔除 + 文本，完整实现可用 HTML→markdown 转换）；
+//! - content-type 分类 html / text；HTML 经轻量 HTML→Markdown 转换（保留标题 /
+//!   段落 / 列表 / 链接 / 表格 / 代码块 / 强调，剔除 script/style/hidden）；
 //! - 输出统一 `Fetched <url> (HTTP <status>)` 头 + 外部内容提示 +
 //!   截断 footer（`formatFetchOutput` 形态）。
 //!
@@ -183,7 +183,7 @@ async fn fetch_url(
 
     let kind = classify_content_type(&content_type);
     let content = match kind {
-        "html" => html_to_text(&content),
+        "html" => html_to_markdown(&content),
         _ => content,
     };
     Ok(FetchOutcome { url: final_url, status_code, kind: if kind == "html" { "html" } else { "text" }, content, truncated })
@@ -251,6 +251,233 @@ pub fn html_to_text(html: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// 轻量 HTML→Markdown：保留文档结构（标题 / 段落 / 列表 / 链接 / 表格 /
+/// 代码块 / 强调），剔除 script/style/hidden 等非内容元素。
+///
+/// 与 [`html_to_text`] 的差别：后者只留纯文本，丢失结构；本函数产出模型更易
+/// 消费的 markdown（表格转 GFM 管道表、链接转 `[text](url)`、标题转 `#`）。
+/// 仍是轻量实现（非完整 turndown）：不处理嵌套表格、不解析 CSS 布局。
+pub fn html_to_markdown(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    // 当前是否处于跳过区（script/style/noscript/hidden）。
+    let mut skip_tag: Option<String> = None;
+    // 表格状态：是否在 table 内、当前行单元格、是否表头行。
+    let mut in_table = false;
+    let mut row: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut header_written = false;
+    // 链接栈：`<a href>` 打开时压栈，闭合时补 `](url)`。
+    let mut pending_links: Vec<String> = Vec::new();
+    // 列表状态：当前是否在 li 内（用于前缀）。
+    let mut in_li = false;
+    let mut li_ordered = false;
+    // 代码块状态。
+    let mut in_pre = false;
+    let mut chars = html.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c != '<' {
+            if skip_tag.is_some() {
+                continue;
+            }
+            // 表格内文本进当前单元格，其余进正文。
+            let target = if in_table { &mut cell } else { &mut out };
+            if c == '&' {
+                let entity: String = chars.clone().take(6).collect();
+                if let Some((decoded, len)) = decode_entity(&entity) {
+                    target.push_str(decoded);
+                    for _ in 0..len {
+                        chars.next();
+                    }
+                    continue;
+                }
+            }
+            target.push(c);
+            continue;
+        }
+        // 读一个完整标签（到 '>' 为止）。
+        let mut tag = String::new();
+        for next in chars.by_ref() {
+            if next == '>' {
+                break;
+            }
+            tag.push(next);
+        }
+        let trimmed = tag.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let is_close = lower.starts_with('/');
+        let name: String = lower
+            .trim_start_matches('/')
+            .split(|ch: char| ch.is_whitespace() || ch == '/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+
+        // 跳过区进出（script/style/noscript + hidden 属性）。
+        if let Some(active) = &skip_tag {
+            if is_close && name == *active {
+                skip_tag = None;
+            }
+            continue;
+        }
+        let hidden = lower.contains("hidden") || lower.contains("aria-hidden=\"true\"");
+        if !is_close && matches!(name.as_str(), "script" | "style" | "noscript" | "svg" | "iframe") {
+            skip_tag = Some(name);
+            continue;
+        }
+        if hidden {
+            // 自闭合或成对标签：统一按跳过处理（成对时由 skip_tag 收尾）。
+            if !lower.ends_with('/') {
+                skip_tag = Some(name);
+            }
+            continue;
+        }
+
+        match (name.as_str(), is_close) {
+            ("h1", false) => push_block(&mut out, "\n\n# "),
+            ("h2", false) => push_block(&mut out, "\n\n## "),
+            ("h3", false) => push_block(&mut out, "\n\n### "),
+            ("h4", false) => push_block(&mut out, "\n\n#### "),
+            ("h5", false) => push_block(&mut out, "\n\n##### "),
+            ("h6", false) => push_block(&mut out, "\n\n###### "),
+            ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", true) => out.push('\n'),
+            ("p" | "div" | "section" | "article" | "header" | "footer" | "main", false) => {
+                push_block(&mut out, "\n\n")
+            }
+            ("p" | "div" | "section" | "article" | "header" | "footer" | "main", true) => {
+                out.push('\n')
+            }
+            ("br", _) => out.push('\n'),
+            ("hr", _) => push_block(&mut out, "\n\n---\n\n"),
+            ("ul", false) => {
+                push_block(&mut out, "\n");
+                li_ordered = false;
+            }
+            ("ol", false) => {
+                push_block(&mut out, "\n");
+                li_ordered = true;
+            }
+            ("ul" | "ol", true) => out.push('\n'),
+            ("li", false) => {
+                push_block(&mut out, "\n");
+                out.push_str(if li_ordered { "1. " } else { "- " });
+                in_li = true;
+            }
+            ("li", true) => {
+                in_li = false;
+                out.push('\n');
+            }
+            ("strong" | "b", false) => out.push_str("**"),
+            ("strong" | "b", true) => out.push_str("**"),
+            ("em" | "i", false) => out.push('*'),
+            ("em" | "i", true) => out.push('*'),
+            ("code", false) if !in_pre => out.push('`'),
+            ("code", true) if !in_pre => out.push('`'),
+            ("pre", false) => {
+                push_block(&mut out, "\n\n```\n");
+                in_pre = true;
+            }
+            ("pre", true) => {
+                out.push_str("\n```\n\n");
+                in_pre = false;
+            }
+            ("blockquote", false) => push_block(&mut out, "\n\n> "),
+            ("blockquote", true) => out.push('\n'),
+            ("a", false) => {
+                // 提取 href，输出 `[`，闭合时补 `](url)`。
+                if let Some(href) = attr_value(trimmed, "href") {
+                    pending_links.push(href);
+                    out.push('[');
+                }
+            }
+            ("a", true) => {
+                if let Some(href) = pending_links.pop() {
+                    out.push_str(&format!("]({href})"));
+                }
+            }
+            ("img", false) => {
+                let src = attr_value(trimmed, "src").unwrap_or_default();
+                let alt = attr_value(trimmed, "alt").unwrap_or_default();
+                if !src.is_empty() {
+                    out.push_str(&format!("![{alt}]({src})"));
+                }
+            }
+            ("table", false) => {
+                push_block(&mut out, "\n\n");
+                in_table = true;
+                header_written = false;
+            }
+            ("table", true) => {
+                in_table = false;
+                out.push('\n');
+            }
+            ("tr", false) => row.clear(),
+            ("tr", true) => {
+                if !row.is_empty() {
+                    out.push_str(&format!("| {} |\n", row.join(" | ")));
+                    if !header_written {
+                        // 首行后补 GFM 分隔行。
+                        let sep = vec!["---"; row.len()].join(" | ");
+                        out.push_str(&format!("| {sep} |\n"));
+                        header_written = true;
+                    }
+                    row.clear();
+                }
+            }
+            ("td" | "th", false) => {
+                cell.clear();
+            }
+            ("td" | "th", true) => {
+                row.push(cell.trim().replace('|', "\\|"));
+                cell.clear();
+            }
+            _ => {}
+        }
+        let _ = in_li;
+    }
+    // 收尾：压缩连续空行（最多保留一个空行）。
+    let mut result = String::with_capacity(out.len());
+    let mut blank_run = 0usize;
+    for line in out.lines() {
+        if line.trim().is_empty() {
+            blank_run += 1;
+            if blank_run > 1 {
+                continue;
+            }
+        } else {
+            blank_run = 0;
+        }
+        result.push_str(line.trim_end());
+        result.push('\n');
+    }
+    result.trim().to_string()
+}
+
+/// 追加块级前缀（避免行首多余空白）。
+fn push_block(out: &mut String, prefix: &str) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(prefix);
+}
+
+/// 从标签文本中提取属性值（`href="..."` / `src='...'`）。
+fn attr_value(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{name}=");
+    let start = lower.find(&needle)? + needle.len();
+    let rest = &tag[start..];
+    let quote = rest.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let body = &rest[1..];
+        let end = body.find(quote)?;
+        Some(body[..end].to_string())
+    } else {
+        let end = rest.find(|c: char| c.is_whitespace() || c == '>').unwrap_or(rest.len());
+        Some(rest[..end].to_string())
+    }
 }
 
 /// 解码常见 HTML 实体（教学子集）。

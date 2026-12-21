@@ -1,0 +1,16 @@
+{
+  "id": "color-cards",
+  "name": "配色卡片",
+  "version": "0.1.0",
+  "description": "6 张预设配色卡片（名称 + HEX + 色块预览），点击整页背景切换为该配色。",
+  "author": "Ava Team",
+  "homepage": "https://github.com/sungatetop/Ava2",
+  "license": "MIT",
+  "icon": "M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z M7 11h.01 M11 7h.01 M12 15h.01 M15 11h.01",
+  "hostApi": 2,
+  "inject": ["slots", "storage"],
+  "surfaces": ["surface.main", "nav.sidebar"],
+  "contributes": {
+    "apps": [{ "id": "main", "entry": "main.js" }]
+  }
+}

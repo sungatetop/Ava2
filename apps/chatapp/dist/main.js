@@ -207,7 +207,7 @@ function openInCanvas(path2, sessionId) {
 }
 
 // src/chat-view.tsx
-import { Fragment as Fragment6, useEffect as useEffect6, useRef as useRef5, useState as useState7 } from "react";
+import { Fragment as Fragment6, useEffect as useEffect6, useMemo as useMemo2, useRef as useRef5, useState as useState7 } from "react";
 
 // src/composer-chips.tsx
 import { useEffect as useEffect2, useRef as useRef2, useState as useState2 } from "react";
@@ -271,6 +271,7 @@ function Popover({ anchor, open, onClose, side = "top", width = 280, children })
 // src/composer-chips.tsx
 import { Fragment, jsx as jsx2, jsxs } from "react/jsx-runtime";
 var APPROVALS = [
+  { value: "read-only", label: "\u53EA\u8BFB", hint: "\u6240\u6709\u5199\u64CD\u4F5C\u4E0E\u7834\u574F\u6027\u547D\u4EE4\u90FD\u9700\u5BA1\u6279" },
   { value: "workspace-write", label: "\u5DE5\u4F5C\u533A\u5199", hint: "\u53EA\u8BFB\u4E0E\u5DE5\u4F5C\u533A\u5185\u5199\u76F4\u901A\uFF1B\u8D8A\u754C\u5199\u3001\u7834\u574F\u6027\u547D\u4EE4\u3001\u7F51\u7EDC\u8BBF\u95EE\u9700\u5BA1\u6279" },
   { value: "auto", label: "\u81EA\u52A8", hint: "\u5E38\u89C4\u5DE5\u5177\u8C03\u7528\u81EA\u52A8\u653E\u884C" },
   { value: "danger-full-access", label: "\u5168\u653E\u884C", hint: "\u8DF3\u8FC7\u6240\u6709\u5BA1\u6279\uFF0C\u8C28\u614E\u4F7F\u7528" }
@@ -312,6 +313,12 @@ function ApprovalIcon({ preset }) {
     return /* @__PURE__ */ jsxs("svg", { ...common, children: [
       /* @__PURE__ */ jsx2("path", { d: "M12 3 2.5 20h19L12 3Z" }),
       /* @__PURE__ */ jsx2("path", { d: "M12 9v5M12 17.5v.01" })
+    ] });
+  }
+  if (preset === "read-only") {
+    return /* @__PURE__ */ jsxs("svg", { ...common, children: [
+      /* @__PURE__ */ jsx2("path", { d: "M1.8 12S5.5 5 12 5s10.2 7 10.2 7-3.7 7-10.2 7S1.8 12 1.8 12Z" }),
+      /* @__PURE__ */ jsx2("circle", { cx: "12", cy: "12", r: "3" })
     ] });
   }
   return /* @__PURE__ */ jsxs("svg", { ...common, children: [
@@ -621,6 +628,11 @@ function asRecord(value) {
 function asString(value) {
   return typeof value === "string" ? value : "";
 }
+function inputTextOf(value) {
+  if (typeof value === "string") return value;
+  if (value === null || value === void 0) return "";
+  return JSON.stringify(value, null, 2);
+}
 function textBlocks(message) {
   const m = asRecord(message);
   const blocks = Array.isArray(m?.blocks) ? m.blocks : [];
@@ -649,7 +661,16 @@ function contentText(content3) {
 }
 function isInjected(message) {
   const m = asRecord(message);
-  return m?.source != null;
+  if (m?.source != null) return true;
+  const blocks = Array.isArray(m?.blocks) ? m.blocks : [];
+  return blocks.some((b) => asString(asRecord(b)?.text).includes("<system-reminder>"));
+}
+function taskNotificationText(message) {
+  const raw = textBlocks(message);
+  const match = /<task-notification>([\s\S]*?)<\/task-notification>/.exec(raw);
+  if (!match) return null;
+  const body = match[1].trim();
+  return body === "" ? null : body;
 }
 function asNumber(value) {
   return typeof value === "number" ? value : -1;
@@ -754,14 +775,52 @@ function todosFromEvent(raw) {
     ];
   });
 }
+var KNOWN_NON_RENDERED_DURABLE = /* @__PURE__ */ new Set([
+  // 上层已消费
+  "session_title",
+  "todo_write",
+  "goal_change",
+  "plan_mode",
+  "plan_wanted",
+  // 会话元事件
+  "session_started",
+  "model_selection",
+  "system_message",
+  "step_start",
+  "step_end",
+  "session_end",
+  // log-only 簿记与审计
+  "compaction_pruned",
+  "image_offload",
+  "hook_invoked",
+  "hook_result",
+  "workspace_instructions",
+  "workspace_changed",
+  "plan_run_done",
+  "approval_audited",
+  "presented",
+  "working_dir",
+  "worktree_change",
+  "team_member_change",
+  "team_task_change",
+  "fork_seed",
+  "approval_preset",
+  "feedback_record",
+  "subagent_model_selection_policy",
+  "subagent_descriptor"
+]);
 function applyDurable(items, raw) {
   const ev = asRecord(raw);
   if (!ev) return items;
+  if (typeof ev.type === "string" && KNOWN_NON_RENDERED_DURABLE.has(ev.type)) return items;
   switch (ev.type) {
     case "turn_start":
       return openTurn(items, asNumber(ev.turn));
     case "user_message": {
-      if (isInjected(ev.message)) return items;
+      if (isInjected(ev.message)) {
+        const notice = taskNotificationText(ev.message);
+        return notice === null ? items : [...items, { kind: "notice", tone: "task", text: notice }];
+      }
       const text7 = textBlocks(ev.message);
       const attachments = imageBlocks(ev.message);
       if (!text7 && attachments.length === 0) return items;
@@ -786,7 +845,7 @@ function applyDurable(items, raw) {
       const call = asRecord(ev.call);
       if (!call) return items;
       const id = asString(call.id);
-      const inputText = asString(call.input);
+      const inputText = inputTextOf(call.input);
       return withStreamingTurn(openTurn(items, asNumber(ev.turn)), (t) => {
         if (id !== "" && t.steps.some((s) => s.id === id)) {
           return {
@@ -907,6 +966,7 @@ function applyDurable(items, raw) {
       return items;
     }
     default:
+      console.warn("[chatapp] \u672A\u8BC6\u522B\u7684 durable \u4E8B\u4EF6\u5E27", ev.type);
       return items;
   }
 }
@@ -990,6 +1050,7 @@ function applyFrame(items, frame) {
     case "turn_report":
       return withLastTurn(items, (t) => ({ ...t, report: turnReportFromFrame(frame) }));
     default:
+      console.warn("[chatapp] \u672A\u8BC6\u522B\u7684\u4E8B\u4EF6\u5E27\u7C7B\u578B", frame.type);
       return items;
   }
 }
@@ -1001,6 +1062,35 @@ function truncate(text7, max) {
 function firstLine(text7, max) {
   const line = text7.trim().split("\n").map((s) => s.trim()).find(Boolean) ?? "";
   return truncate(line.replace(/\s+/g, " "), max);
+}
+var INPUT_SUMMARY_KEYS = [
+  "description",
+  "command",
+  "file_path",
+  "path",
+  "pattern",
+  "query",
+  "prompt",
+  "url",
+  "job_id",
+  "content"
+];
+function toolInputSummary(inputText, max) {
+  const text7 = (inputText ?? "").trim();
+  if (!text7) return "";
+  if (text7.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text7);
+      if (typeof parsed === "object" && parsed !== null) {
+        for (const key of INPUT_SUMMARY_KEYS) {
+          const value = parsed[key];
+          if (typeof value === "string" && value.trim() !== "") return firstLine(value, max);
+        }
+      }
+    } catch {
+    }
+  }
+  return firstLine(text7, max);
 }
 function formatTokens(value) {
   if (!Number.isFinite(value) || value <= 0) return "0";
@@ -1031,7 +1121,7 @@ function turnUsageOf(item) {
 }
 
 // src/items.tsx
-import { Fragment as Fragment3, useState as useState4 } from "react";
+import { Fragment as Fragment3, memo, useState as useState4 } from "react";
 
 // node_modules/devlop/lib/default.js
 function ok() {
@@ -14737,9 +14827,9 @@ function useCopy() {
 function itemAnchor(index3) {
   return `cc-item-${index3}`;
 }
-function Markdown2({ text: text7 }) {
+var Markdown2 = memo(function Markdown3({ text: text7 }) {
   return /* @__PURE__ */ jsx4("div", { className: "cc-md", children: /* @__PURE__ */ jsx4(Markdown, { remarkPlugins: [remarkGfm], components: { pre: CodeBlock }, children: text7 }) });
-}
+});
 function CodeBlock({ children }) {
   const child = Array.isArray(children) ? children[0] : children;
   const props = child?.props;
@@ -14784,7 +14874,7 @@ function ToolRow({ step }) {
   const isPresent = step.name.toLowerCase() === "present";
   const hasDetail = Boolean(step.inputText || step.resultText && !isPresent);
   const todo = step.name.toLowerCase() === "todo_write" ? todoSummary(step.inputText ?? step.resultText) : null;
-  const summary = step.running ? "\u8FD0\u884C\u4E2D\u2026" : todo ? todo.text : firstLine(step.isError ? step.resultText ?? "" : step.inputText ?? "", 72);
+  const summary = step.running ? "\u8FD0\u884C\u4E2D\u2026" : todo ? todo.text : firstLine(step.isError ? step.resultText ?? "" : "", 72) || toolInputSummary(step.inputText, 72);
   return /* @__PURE__ */ jsxs3("div", { className: "cc-tool", children: [
     /* @__PURE__ */ jsxs3(
       "button",
@@ -14874,10 +14964,19 @@ function ReasoningRow({ thinking, live }) {
     /* @__PURE__ */ jsxs3("button", { className: "cc-row", "aria-expanded": open, onClick: () => setOpen((v) => !v), children: [
       /* @__PURE__ */ jsx4("span", { className: "cc-chevron" + (open ? " open" : ""), children: /* @__PURE__ */ jsx4(Icon, { d: ICON.chevron }) }),
       /* @__PURE__ */ jsx4("span", { className: "cc-tool-name", children: live ? "\u601D\u8003\u4E2D" : "\u601D\u8003" }),
-      !open && /* @__PURE__ */ jsx4("span", { className: "cc-row-summary" + (live ? " cc-shimmer" : ""), children: summary })
+      !open && summary && /* @__PURE__ */ jsxs3(Fragment4, { children: [
+        /* @__PURE__ */ jsx4("span", { className: "cc-tool-sep", "aria-hidden": "true" }),
+        /* @__PURE__ */ jsx4("span", { className: "cc-row-summary" + (live ? " cc-shimmer" : ""), children: summary })
+      ] })
     ] }),
     open && /* @__PURE__ */ jsx4("div", { className: "cc-thinking", children: /* @__PURE__ */ jsx4(Markdown2, { text: thinking }) })
   ] });
+}
+function turnEndLabel(reason) {
+  if (reason === "" || reason === "completed" || reason.startsWith("cancelled")) return "";
+  if (reason === "max-tokens") return "\u5DF2\u8FBE\u4E0A\u9650";
+  if (reason.startsWith("rejected")) return `\u88AB\u62D2\u7EDD\uFF1A${reason.slice("rejected:".length).trim()}`;
+  return reason;
 }
 function ProcessBlock({ item }) {
   const [open, setOpen] = useState4(false);
@@ -14885,13 +14984,14 @@ function ProcessBlock({ item }) {
   const steps = item.steps.length;
   const reason = item.report?.reason ?? "";
   const meta = live ? "\u5904\u7406\u4E2D\u2026" : [
-    reason === "cancelled" ? "\u5DF2\u53D6\u6D88" : "\u5DF2\u5B8C\u6210",
+    reason.startsWith("cancelled") ? "\u5DF2\u53D6\u6D88" : "\u5DF2\u5B8C\u6210",
     steps > 0 ? `${steps} \u6B65` : "",
-    reason === "cancelled" ? "" : reason
+    turnEndLabel(reason)
   ].filter(Boolean).join(" \xB7 ");
   const hasThinking = item.thinkingSegs.some((s) => s.trim() !== "");
   const empty3 = !hasThinking && steps === 0;
   const tailSeg = item.thinkingSegs[steps] ?? "";
+  const activeStep = live ? [...item.steps].reverse().find((s) => s.running) : void 0;
   return /* @__PURE__ */ jsxs3("div", { children: [
     /* @__PURE__ */ jsxs3(
       "button",
@@ -14906,6 +15006,7 @@ function ProcessBlock({ item }) {
         ]
       }
     ),
+    live && !open && (activeStep || tailSeg.trim() !== "") && /* @__PURE__ */ jsx4("div", { className: "cc-process-live", children: activeStep ? /* @__PURE__ */ jsx4(ToolRow, { step: activeStep }) : /* @__PURE__ */ jsx4(ReasoningRow, { thinking: tailSeg, live: !item.answer }) }),
     open && /* @__PURE__ */ jsxs3("div", { className: "cc-process-body", children: [
       item.steps.map((s, i) => {
         const seg = item.thinkingSegs[i] ?? "";
@@ -14984,7 +15085,7 @@ function AssistantTurn({
   const [copied, copy] = useCopy();
   const usage = turnUsageOf(item);
   const tokens = usageTotal(usage);
-  const hasProcess = item.thinkingSegs.some((s) => s.trim() !== "") || item.steps.length > 0 || tokens > 0;
+  const hasProcess = item.thinkingSegs.some((s) => s.trim() !== "") || item.steps.length > 0;
   const deliverables = presentedOf(item);
   return /* @__PURE__ */ jsxs3("div", { className: "cc-assistant", id, children: [
     item.retryText && /* @__PURE__ */ jsxs3("div", { className: "cc-note", children: [
@@ -15023,6 +15124,12 @@ function UserBubble({
   ] });
 }
 function NoticeView({ text: text7, tone }) {
+  if (tone === "task") {
+    return /* @__PURE__ */ jsxs3("div", { className: "cc-notice is-task", children: [
+      /* @__PURE__ */ jsx4("span", { className: "cc-notice-icon", children: /* @__PURE__ */ jsx4(Icon, { d: ICON.terminal }) }),
+      /* @__PURE__ */ jsx4("span", { className: "cc-notice-body", children: text7 })
+    ] });
+  }
   return /* @__PURE__ */ jsx4("div", { className: "cc-notice" + (tone === "error" ? " is-error" : ""), children: text7 });
 }
 function CommandEcho({ name: name2, args }) {
@@ -15306,6 +15413,14 @@ var chatappCss = `
   flex-direction: column;
   height: 100%;
   min-height: 0;
+}
+
+/* \u952E\u76D8\u7126\u70B9\u53EF\u89C1\u6027\uFF1A\u9F20\u6807\u70B9\u51FB\u4E0D\u63CF\u8FB9\uFF08:focus-visible \u4EC5\u952E\u76D8\u5BFC\u822A\u89E6\u53D1\uFF09\uFF0C
+   \u63CF\u8FB9\u8272\u7528\u4E1A\u52A1\u4E3B\u8272 token\uFF0C\u4EAE\u6697\u4E3B\u9898\u81EA\u52A8\u8DDF\u968F */
+.cc-root :focus-visible {
+  outline: 1.5px solid var(--cc-blue);
+  outline-offset: 1px;
+  border-radius: 3px;
 }
 
 [data-theme="dark"] .cc-root,
@@ -15822,16 +15937,17 @@ var chatappCss = `
   }
 }
 
-/* \u2500\u2500 \u8F6E\u6B21\u8FC7\u7A0B\u533A\uFF1A33px \u5934 + \u534A\u50CF\u7D20\u4E0B\u8FB9\u7EBF\uFF0C\u9ED8\u8BA4\u6298\u53E0 \u2500\u2500 */
+/* \u2500\u2500 \u8F6E\u6B21\u8FC7\u7A0B\u533A\uFF1A33px \u6298\u53E0\u5934\uFF08\u5185\u5BB9\u81EA\u9002\u5E94\u5BBD\uFF0Cdsh webui \u540C\u6B3E\u77ED\u884C\u4E0D\u8D2F\u7A7F\u6D88\u606F\u533A\uFF09\uFF0C\u9ED8\u8BA4\u6298\u53E0 \u2500\u2500 */
 .cc-process-head {
   display: flex;
   align-items: center;
   gap: var(--ava-space-2, 8px);
-  width: 100%;
+  width: fit-content;
   height: 33px;
-  padding: 0;
+  padding: 0 8px;
+  margin-left: -8px;
   border: none;
-  border-bottom: 0.5px solid var(--cc-l2);
+  border-radius: 8px;
   background: transparent;
   color: var(--cc-t3);
   font: inherit;
@@ -15841,8 +15957,9 @@ var chatappCss = `
   cursor: pointer;
 }
 
-.cc-process-head:hover {
+.cc-process-head:hover:not(:disabled) {
   color: var(--cc-t2);
+  background: var(--cc-hover);
 }
 
 .cc-chevron {
@@ -15870,6 +15987,12 @@ var chatappCss = `
   flex-direction: column;
   gap: var(--ava-space-0, 2px);
   padding: var(--ava-space-2, 8px) 0 0;
+}
+
+/* \u6D41\u5F0F\u9884\u89C8\uFF1A\u6298\u53E0\u5934\u4E0B\u7684\u5F53\u524D\u6D3B\u52A8\u884C\uFF08\u8FD0\u884C\u4E2D\u7684\u5DE5\u5177 / \u672B\u6BB5\u601D\u8003\u6458\u8981\uFF09\u3002
+   \u4E0E\u5C55\u5F00\u4F53\u540C\u4E00\u7F29\u8FDB\u53E3\u5F84\uFF0C\u8F6E\u6B21\u7ED3\u675F\u540E\u81EA\u52A8\u6D88\u5931\uFF0C\u4E0D\u7559\u89C6\u89C9\u6B8B\u7559\u3002 */
+.cc-process-live {
+  padding-top: var(--ava-space-1, 4px);
 }
 
 /* \u2500\u2500 \u601D\u8003\u884C\uFF1A24px \u884C\u9AD8\uFF0Ctertiary \u2192 hover secondary \u2500\u2500 */
@@ -15958,7 +16081,14 @@ var chatappCss = `
   flex-direction: column;
 }
 
+/* \u884C\u6807\u9898\uFF08\u5DE5\u5177\u540D / \u601D\u8003\uFF09\uFF1A\u4E0D\u53C2\u4E0E flex \u6536\u7F29\u3001\u4E0D\u6362\u884C\u3002
+ * \u5BF9\u9F50 dsh DisclosureRow \u7684 title \u89C4\u5219\uFF08flex: none\uFF09\u2014\u2014\u6458\u8981\uFF08flex:1 1 auto +
+ * min-width:0\uFF09\u627F\u62C5\u5168\u90E8\u6536\u7F29\uFF0C\u6807\u9898\u4FDD\u6301\u5355\u884C\uFF1B\u5426\u5219\u957F\u6458\u8981\u4F1A\u628A\u4E2D\u6587\u6807\u9898\u9010\u5B57\u65AD\u884C
+ * \u6210\u7AD6\u6392\uFF08\u300C\u601D
+\u8003\u300D\uFF09\uFF0C\u4E14\u6491\u7834 24px \u884C\u9AD8\u3002 */
 .cc-tool-name {
+  flex: none;
+  white-space: nowrap;
   color: var(--cc-t2);
   font-size: 13px;
   font-variant-numeric: tabular-nums;
@@ -16162,21 +16292,26 @@ var chatappCss = `
   font-weight: 600;
 }
 
-/* \u4EE3\u7801\u5757\uFF1A\u4EE3\u7801\u5E95\u8272 + radius 16 + sticky \u8BED\u8A00\u6761 */
+/* \u4EE3\u7801\u5757\uFF1A\u4EE3\u7801\u5E95\u8272 + radius 16 + \u8BED\u8A00\u6761\u3002
+   --cc-code-bg \u4E0E\u9875\u9762\u5E95\u51E0\u4E4E\u540C\u8272\uFF08\u4EAE\u8272 #f9fafb / \u767D\u5E95\uFF0C\u6DF1\u8272 #1b1b1c / \u6DF1\u5E95\uFF09\uFF0C
+   \u53EA\u9760\u5E95\u8272\u5212\u4E0D\u51FA\u5757\u8FB9\u754C\uFF0C\u5FC5\u987B\u8865\u4E00\u5708\u63CF\u8FB9\uFF0C\u5426\u5219\u4EE3\u7801\u5757\u770B\u8D77\u6765\u50CF\u60AC\u7A7A\u7684\u7A7A\u767D\u533A\u57DF\u3002 */
 .cc-code {
   margin: var(--ava-space-4, 16px) 0;
   overflow: hidden;
+  border: 0.5px solid var(--cc-l3);
   border-radius: var(--ava-radius-lg, 16px);
   background: var(--cc-code-bg);
 }
 
+/* \u8BED\u8A00\u6761\uFF1A\u8BED\u8A00\u6807\u8BC6\u964D\u7EA7\u4E3A tertiary\uFF08\u5F31\u4E8E\u4EE3\u7801\u6B63\u6587\uFF09\uFF0C\u53F3\u4FA7\u300C\u590D\u5236\u300D\u4FDD\u6301\u53EF\u70B9\u3002
+   \u5206\u9694\u7EBF\u7528 l2\uFF0810% \u9ED1\uFF09\u2014\u2014l1 \u53EA\u6709 4%\uFF0C\u4E0E\u5E95\u8272\u53E0\u52A0\u540E\u57FA\u672C\u4E0D\u53EF\u89C1\u3002 */
 .cc-code-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 9px 14px;
-  border-bottom: 0.5px solid var(--cc-l1);
-  color: var(--cc-t1);
+  border-bottom: 0.5px solid var(--cc-l2);
+  color: var(--cc-t3);
   font-family: var(--cc-mono);
   font-size: 11px;
   line-height: 18px;
@@ -17802,6 +17937,31 @@ var chatappCss = `
   color: var(--cc-danger);
 }
 
+/* \u540E\u53F0\u4EFB\u52A1\u5B8C\u6210\u901A\u77E5\uFF08\u5BBF\u4E3B\u6CE8\u5165\uFF0C\u975E\u7528\u6237\u89E6\u53D1\uFF09\uFF1A\u7EC8\u7AEF\u56FE\u6807 + \u5DE6\u4FA7\u7EC6\u7EBF\u533A\u5757\uFF0C
+   \u4E0E\u4E0A\u65B9\u540C\u6784\u7684\u666E\u901A\u56DE\u6267\u5728\u89C6\u89C9\u4E0A\u533A\u5206\u5F00\u3002 */
+.cc-notice.is-task {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--ava-space-2, 8px);
+  padding: var(--ava-space-2, 8px) var(--ava-space-3, 10px);
+  border-radius: var(--ava-radius-sm, 10px);
+  background: color-mix(in srgb, var(--cc-t1) 4%, transparent);
+  color: var(--cc-t2);
+}
+
+.cc-notice-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  color: var(--cc-t3);
+}
+
+.cc-notice-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 /* \u2500\u2500 \u547D\u4EE4\u6761\u76EE\uFF1A\u53F3\u5BF9\u9F50\u56DE\u663E\u6C14\u6CE1 + \u7ED3\u679C\u884C \u2500\u2500 */
 .cc-cmd {
   display: flex;
@@ -18381,7 +18541,7 @@ function cellsFromTurn(item, turn) {
         kind: "tool",
         tag: TAG_BY_KIND.tool,
         title: step.name,
-        summary: step.inputText.trim() ? firstLine(step.inputText, 100) : void 0,
+        summary: toolInputSummary(step.inputText, 100) || void 0,
         detail: toolDetail(step.inputText, step.resultText),
         ok: step.running ? void 0 : !step.isError,
         running: step.running
@@ -19010,7 +19170,13 @@ ${item.text.trim()}`);
     }
     if (item.kind !== "turn") continue;
     if (item.steps.length > 0) {
-      const lines = item.steps.map((s) => stepLine(s.name, s.isError, firstLine(s.resultText ?? s.inputText ?? "", 120)));
+      const lines = item.steps.map(
+        (s) => stepLine(
+          s.name,
+          s.isError,
+          s.resultText ? firstLine(s.resultText, 120) : toolInputSummary(s.inputText, 120)
+        )
+      );
       blocks.push(`> \u5DE5\u5177\u8C03\u7528
 >
 ${lines.map((l) => `> ${l}`).join("\n")}`);
@@ -19093,7 +19259,7 @@ var ICON2 = {
   image: "M4 5h16v14H4z M8.5 11a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z M4 16l5-5 4 4 3-3 4 4",
   terminal: "M4 5h16v14H4z M8 10l2 2-2 2 M13 14h3"
 };
-var APPROVAL_PRESETS = ["workspace-write", "auto", "danger-full-access"];
+var APPROVAL_PRESETS = ["read-only", "workspace-write", "auto", "danger-full-access"];
 function goalFromEvent(event) {
   const snap = event?.snapshot;
   if (!snap || typeof snap.id !== "string" || typeof snap.objective !== "string") return null;
@@ -19114,34 +19280,58 @@ function goalFromEvent(event) {
 function planFromEvent(event) {
   return { active: event?.active === true, pending: null };
 }
-var SLASH_COMMANDS = [
-  { name: "goal", args: "[<\u76EE\u6807>|clear|edit <\u76EE\u6807>|pause|resume]", label: "\u76EE\u6807", desc: "\u8BBE\u7F6E\u6216\u67E5\u770B\u957F\u671F\u4EFB\u52A1\u76EE\u6807", section: "add", icon: ICON2.target },
-  { name: "plan", args: "[off|\u6D88\u606F]", label: "\u8BA1\u5212", desc: "\u8FDB\u5165\u6216\u9000\u51FA\u8BA1\u5212\u6A21\u5F0F", section: "add", icon: ICON2.plan },
-  { name: "compact", label: "\u538B\u7F29", desc: "\u538B\u7F29\u4EE5\u4E0A\u5BF9\u8BDD\u5185\u5BB9", section: "commands", icon: ICON2.terminal },
-  { name: "permission", args: "[<\u9884\u8BBE>]", label: "\u6743\u9650", desc: "\u67E5\u770B\u6216\u5207\u6362\u5BA1\u6279\u9884\u8BBE", section: "commands", icon: ICON2.terminal },
-  { name: "feedback", args: "<\u6587\u672C>", label: "\u53CD\u9988", desc: "\u8BB0\u5F55\u4E00\u6761\u4F1A\u8BDD\u53CD\u9988", section: "commands", icon: ICON2.terminal },
-  { name: "export", label: "\u5BFC\u51FA", desc: "\u628A\u672C\u4F1A\u8BDD\u5BFC\u51FA\u4E3A Markdown \u6587\u4EF6", section: "commands", icon: ICON2.terminal }
+var MENU_META = [
+  ["goal", { label: "\u76EE\u6807", section: "add", icon: ICON2.target, scope: "host" }],
+  ["plan", { label: "\u8BA1\u5212", section: "add", icon: ICON2.plan, scope: "host" }],
+  ["compact", { label: "\u538B\u7F29", section: "commands", icon: ICON2.terminal, scope: "host" }],
+  ["permission", { label: "\u6743\u9650", section: "commands", icon: ICON2.terminal, scope: "host" }],
+  ["feedback", { label: "\u53CD\u9988", section: "commands", icon: ICON2.terminal, scope: "host" }],
+  [
+    "export",
+    {
+      label: "\u5BFC\u51FA",
+      section: "commands",
+      icon: ICON2.terminal,
+      desc: "\u628A\u672C\u4F1A\u8BDD\u5BFC\u51FA\u4E3A Markdown \u6587\u4EF6",
+      scope: "ui"
+    }
+  ]
 ];
 var SECTION_LABELS = {
   add: "\u6DFB\u52A0",
   commands: "\u6307\u4EE4"
 };
-var COMMAND_ALIASES = {
-  \u76EE\u6807: "goal",
-  \u8BA1\u5212: "plan",
-  \u53CD\u9988: "feedback",
-  \u538B\u7F29: "compact",
-  \u6743\u9650: "permission",
-  \u5BFC\u51FA: "export"
-};
-var HELP_TEXT = [
-  "/compact \u2014 \u538B\u7F29\u4E0A\u4E0B\u6587\uFF08\u522B\u540D /\u538B\u7F29\uFF09",
-  "/goal <\u76EE\u6807> \u2014 \u521B\u5EFA/\u7F16\u8F91\u76EE\u6807\uFF1B/goal pause|resume|complete|block|clear \u64CD\u4F5C\uFF08\u522B\u540D /\u76EE\u6807\uFF09",
-  "/plan [off|\u6D88\u606F] \u2014 \u8FDB\u5165 plan \u6A21\u5F0F\uFF08\u53EF\u5E26\u5F15\u5BFC\u6D88\u606F\uFF09\uFF1B/plan off \u9000\u51FA\uFF08\u522B\u540D /\u8BA1\u5212\uFF09",
-  "/permission [<\u9884\u8BBE>] \u2014 \u67E5\u770B\u6216\u5207\u6362\u5BA1\u6279\u9884\u8BBE\uFF08workspace-write / auto / danger-full-access\uFF09\uFF08\u522B\u540D /\u6743\u9650\uFF09",
-  "/feedback <\u6587\u672C> \u2014 \u8BB0\u5F55\u4E00\u6761\u4F1A\u8BDD\u53CD\u9988\uFF08\u522B\u540D /\u53CD\u9988\uFF09",
-  "/export \u2014 \u628A\u672C\u4F1A\u8BDD\u5BFC\u51FA\u4E3A Markdown \u6587\u4EF6\uFF08\u522B\u540D /\u5BFC\u51FA\uFF09"
-].join("\n");
+var LOCAL_ALIASES = { \u5BFC\u51FA: "export" };
+function buildCommands(catalog) {
+  return MENU_META.map(([name2, meta]) => {
+    const spec = catalog.find((item) => item.name === name2);
+    const args = (spec?.usage ?? "").replace(`/${name2}`, "").trim();
+    return {
+      name: name2,
+      args: args || void 0,
+      label: meta.label,
+      desc: spec?.summary ?? meta.desc ?? "",
+      section: meta.section,
+      icon: meta.icon,
+      usage: spec?.usage ?? `/${name2}`,
+      aliases: spec?.aliases ?? [],
+      scope: spec?.scope ?? meta.scope
+    };
+  });
+}
+function aliasMap(commands) {
+  const map3 = { ...LOCAL_ALIASES };
+  for (const command of commands) {
+    for (const alias of command.aliases) map3[alias] = command.name;
+  }
+  return map3;
+}
+function helpText(commands) {
+  return commands.map((command) => {
+    const aliases = command.aliases.map((alias) => `/${alias}`).join(" ");
+    return `${command.usage} \u2014 ${command.desc}${aliases ? `\uFF08\u522B\u540D ${aliases}\uFF09` : ""}`;
+  }).join("\n");
+}
 function GoalBar({
   goal,
   onAction,
@@ -19280,8 +19470,12 @@ function normalizeQuestions(raw) {
     };
   });
 }
+function frameString(frame, snake, camel) {
+  const raw = frame[snake] ?? frame[camel];
+  return typeof raw === "string" ? raw : void 0;
+}
 function pendingFromFrame(frame) {
-  const requestId = typeof frame.requestId === "string" ? frame.requestId : "";
+  const requestId = frameString(frame, "request_id", "requestId") ?? "";
   if (!requestId) return null;
   switch (frame.type) {
     case "approval_requested":
@@ -19298,7 +19492,7 @@ function pendingFromFrame(frame) {
       return {
         requestId,
         kind: "question",
-        callId: frame.callId,
+        callId: frameString(frame, "call_id", "callId"),
         questions: normalizeQuestions(frame.questions)
       };
     default:
@@ -19358,6 +19552,9 @@ function ChatView({ agent, storage, pickNative }) {
   const [todos, setTodos] = useState7([]);
   const [slashIndex, setSlashIndex] = useState7(0);
   const [slashDismissed, setSlashDismissed] = useState7(false);
+  const [commandCatalog, setCommandCatalog] = useState7([]);
+  const slashCommands = useMemo2(() => buildCommands(commandCatalog), [commandCatalog]);
+  const commandAliases = useMemo2(() => aliasMap(slashCommands), [slashCommands]);
   const busyRef = useRef5(false);
   const sessionRef = useRef5(null);
   const subRef = useRef5(null);
@@ -19365,6 +19562,7 @@ function ChatView({ agent, storage, pickNative }) {
   const inputRef = useRef5(null);
   const fileRef = useRef5(null);
   const slashListRef = useRef5(null);
+  const composingRef = useRef5(false);
   const addFiles = async (files) => {
     const next = [];
     const errs = [];
@@ -19472,7 +19670,9 @@ function ChatView({ agent, storage, pickNative }) {
       if (sessionRef.current !== id) return;
       setInfo(loaded);
       setLastTurn(loaded.lastTurn ?? null);
-    }).catch(() => void 0);
+    }).catch(() => {
+      if (sessionRef.current === id) setError("\u65E0\u6CD5\u8FDE\u63A5\u540E\u53F0\u670D\u52A1\uFF0C\u8BF7\u786E\u8BA4\u8FB9\u8F66\u8FDB\u7A0B\u5DF2\u542F\u52A8");
+    });
     agent.getGoal(id).then((g) => {
       if (sessionRef.current === id) setGoal(g);
     }).catch(() => void 0);
@@ -19483,6 +19683,23 @@ function ChatView({ agent, storage, pickNative }) {
       if (sessionRef.current === id) setTodos(list4);
     }).catch(() => void 0);
   };
+  useEffect6(() => {
+    if (!busy || !sessionId) return;
+    let failures = 0;
+    const timer = window.setInterval(() => {
+      agent.getSession(sessionId).then(() => {
+        if (failures > 0) {
+          failures = 0;
+          sessionRef.current = "";
+          attach(sessionId);
+        }
+      }).catch(() => {
+        failures += 1;
+        if (failures === 2) setError("\u4E0E\u540E\u53F0\u7684\u8FDE\u63A5\u5DF2\u4E2D\u65AD\uFF0C\u6062\u590D\u540E\u5C06\u81EA\u52A8\u91CD\u65B0\u52A0\u8F7D\u4F1A\u8BDD");
+      });
+    }, 1e4);
+    return () => window.clearInterval(timer);
+  }, [busy, sessionId, agent]);
   const refreshSessions = async () => {
     try {
       chatStore.setSessions(await agent.listSessions());
@@ -19491,6 +19708,7 @@ function ChatView({ agent, storage, pickNative }) {
   };
   const homeDirRef = useRef5(null);
   const defaultWorkspace = async () => {
+    if (workspaces[0]) return workspaces[0];
     if (homeDirRef.current) return homeDirRef.current;
     try {
       const listing = await agent.listDirs();
@@ -19539,6 +19757,9 @@ function ChatView({ agent, storage, pickNative }) {
       if (!alive) return;
       setCatalog(data.providers);
       setDraftModel((prev) => prev || data.defaultModel);
+    }).catch(() => void 0);
+    agent.meta().then((data) => {
+      if (alive) setCommandCatalog(data.commands);
     }).catch(() => void 0);
     storage.get("recentWorkspaces").then((list4) => {
       if (alive && Array.isArray(list4)) chatStore.setRecents(list4);
@@ -19633,11 +19854,11 @@ function ChatView({ agent, storage, pickNative }) {
     const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(raw.trim());
     if (!m) return;
     const typed = m[1].toLowerCase();
-    const name2 = COMMAND_ALIASES[typed] ?? typed;
+    const name2 = commandAliases[typed] ?? typed;
     const arg = (m[2] ?? "").trim();
     const id = sessionRef.current;
     setInput("");
-    if (name2 === "goal" || name2 === "plan" || name2 === "compact" || name2 === "feedback" || name2 === "permission") {
+    if (slashCommands.find((c) => c.name === name2)?.scope === "host") {
       if (!id) {
         setItems((prev) => [
           ...prev,
@@ -19663,7 +19884,7 @@ function ChatView({ agent, storage, pickNative }) {
     try {
       switch (name2) {
         case "help":
-          settle(ok3(HELP_TEXT));
+          settle(ok3(helpText(slashCommands)));
           return;
         case "new":
           await newSession(arg || void 0);
@@ -19818,7 +20039,7 @@ function ChatView({ agent, storage, pickNative }) {
   const slashMatch = /^\/(\S*)$/.exec(input2);
   const slashMenuOpen = slashMatch !== null && !busy;
   const slashQuery = (slashMatch?.[1] ?? "").toLowerCase();
-  const slashFiltered = slashMenuOpen ? SLASH_COMMANDS.filter((c) => ("/" + c.name).startsWith("/" + slashQuery)) : [];
+  const slashFiltered = slashMenuOpen ? slashCommands.filter((c) => ("/" + c.name).startsWith("/" + slashQuery)) : [];
   const slashActive = Math.min(slashIndex, Math.max(slashFiltered.length - 1, 0));
   const [slashOverflowBelow, setSlashOverflowBelow] = useState7(false);
   useEffect6(() => {
@@ -19831,6 +20052,7 @@ function ChatView({ agent, storage, pickNative }) {
     document.getElementById(`cc-slash-option-${slashActive}`)?.scrollIntoView({ block: "nearest" });
   }, [slashMenuOpen, slashDismissed, slashActive, slashFiltered.length]);
   const onKeyDown = (e) => {
+    if (e.nativeEvent.isComposing || composingRef.current) return;
     if (slashMenuOpen && !slashDismissed && slashFiltered.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -19945,7 +20167,7 @@ function ChatView({ agent, storage, pickNative }) {
         )
       )
     ] }) }) }),
-    error && /* @__PURE__ */ jsx7("div", { className: "cc-error", children: error }),
+    error && /* @__PURE__ */ jsx7("div", { className: "cc-error", role: "alert", children: error }),
     view === "chat" && /* @__PURE__ */ jsxs6("div", { className: "cc-composer-wrap", children: [
       /* @__PURE__ */ jsx7(TodoPanel, { todos }),
       goal && goal.phase !== "complete" && /* @__PURE__ */ jsx7(GoalBar, { goal, onAction: (action) => void onGoalAction(action), onEdit: (o) => void onGoalEdit(o) }),
@@ -20023,6 +20245,8 @@ function ChatView({ agent, storage, pickNative }) {
               setSlashDismissed(false);
             },
             onKeyDown,
+            onCompositionStart: () => composingRef.current = true,
+            onCompositionEnd: () => composingRef.current = false,
             onPaste: (e) => {
               const files = Array.from(e.clipboardData?.files ?? []);
               if (files.length > 0) {

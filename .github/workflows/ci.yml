@@ -1,0 +1,57 @@
+# CI：Rust workspace（含 onion-server）三平台构建与测试 + @ava-ai/sdk 构建与单测。
+# 注：src-tauri 是独立 Tauri 工程（自带前端 + 独立 Cargo.lock），不并入 workspace，本 CI 不覆盖。
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: rust / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # --locked：强制 Cargo.lock 与 manifest 一致，防止依赖漂移
+      - name: 构建 onion-server
+        run: cargo build --locked -p onion-server
+
+      - name: 测试（全 workspace）
+        run: cargo test --locked
+
+  sdk-ts:
+    name: sdk-ts / @ava-ai/sdk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # 仓库根即 npm workspace 根（devDeps：typescript / @types/node）
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 构建
+        working-directory: packages/sdk-ts
+        run: npm run build
+
+      - name: 测试
+        working-directory: packages/sdk-ts
+        run: npm test

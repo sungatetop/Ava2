@@ -121,8 +121,8 @@ Invoke-RestMethod -Method Put -Uri http://127.0.0.1:9800/v1/apps/my-app/enabled 
 Invoke-RestMethod -Method Delete -Uri http://127.0.0.1:9800/v1/apps/my-app
 ```
 
-- 端口：web-ui 默认 `9800`（桌面端由壳动态分配，经 `ctx` 之外的 REST 调用需自行确认）。
-- 安装后宿主增量装配，**无需重启**；在 `http://localhost:1420/` 观察导航 / 主区 / 画布是否出现。
+- 端口：读环境变量 `ONION_SERVER_PORT`（缺省 `9800`；示例 URL 里的 `9800` 按实际端口替换）。App 内一律走 `ctx.agent`，无需自行判断运行环境。
+- 安装后宿主增量装配，**无需重启**；提示用户打开 App 管理（我的应用）并点「刷新」，即可看到并打开新装的 App（也可直接观察导航 / 主区 / 画布）。
 - **安装返回错误码或 App 进入 `failed` 时，读 `references/errors.md` 按表排查后重试。**
 
 ## 9. 交付前自检

@@ -10,7 +10,6 @@ use axum::Json;
 
 use crate::rest::dto::{DeliverableInfo, DeliverablesResponse};
 use crate::rest::error::ApiError;
-use crate::rest::require_session;
 use crate::router::RouterState;
 
 use onion::session::SessionEvent;
@@ -20,15 +19,13 @@ pub(crate) async fn list(
     State(state): State<RouterState>,
     Path(id): Path<String>,
 ) -> Result<Json<DeliverablesResponse>, ApiError> {
-    let session = require_session(&state, &id).await?;
-    let events = session.handle.runtime.session().snapshot();
-    Ok(Json(DeliverablesResponse {
-        deliverables: project(&events),
-    }))
+    Ok(Json(
+        crate::rpc_ops::sessions::deliverables(&state, &id).await?,
+    ))
 }
 
 /// 事件序列 → 交付物清单（同一 `path` 保留最后一次声明）。
-fn project(events: &[SessionEvent]) -> Vec<DeliverableInfo> {
+pub(crate) fn project(events: &[SessionEvent]) -> Vec<DeliverableInfo> {
     let mut deliverables: Vec<DeliverableInfo> = Vec::new();
     for event in events {
         let SessionEvent::Presented {

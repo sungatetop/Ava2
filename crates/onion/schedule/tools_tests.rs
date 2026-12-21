@@ -37,6 +37,7 @@ fn wired() -> (ToolRegistry, Arc<SessionLog>) {
     registry.state().set_agent([
         "schedule_create".into(),
         "schedule_list".into(),
+        "schedule_view".into(),
         "schedule_update".into(),
         "schedule_delete".into(),
     ]);
@@ -72,10 +73,16 @@ fn parsed(registry: &ToolRegistry, name: &str, input: serde_json::Value) -> serd
 }
 
 #[test]
-fn registers_four_tools() {
+fn registers_five_tools() {
     let (registry, _) = wired();
     let names: Vec<String> = registry.definitions().into_iter().map(|d| d.name).collect();
-    for expected in ["schedule_create", "schedule_list", "schedule_update", "schedule_delete"] {
+    for expected in [
+        "schedule_create",
+        "schedule_list",
+        "schedule_view",
+        "schedule_update",
+        "schedule_delete",
+    ] {
         assert!(names.contains(&expected.to_string()), "missing {expected}");
     }
 }
@@ -98,6 +105,33 @@ fn create_then_list() {
     let listed = parsed(&registry, "schedule_list", json!({}));
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert_eq!(listed[0]["id"], id);
+}
+
+#[test]
+fn view_returns_single_record_and_not_found() {
+    let (registry, _) = wired();
+    let created = parsed(
+        &registry,
+        "schedule_create",
+        json!({ "prompt": "drink water", "title": "hydrate", "at": "2030-01-01T00:00:00Z" }),
+    );
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let viewed = parsed(&registry, "schedule_view", json!({ "id": id }));
+    assert_eq!(viewed["id"], id);
+    assert_eq!(viewed["title"], "hydrate");
+    assert_eq!(viewed["state"], "scheduled");
+    assert_eq!(viewed["delivery_mode"], "host");
+
+    let missing = parsed(&registry, "schedule_view", json!({ "id": "schedule-nope" }));
+    assert_eq!(missing["code"], "schedule_not_found");
+}
+
+#[test]
+fn view_rejects_empty_id() {
+    let (registry, _) = wired();
+    let rejected = parsed(&registry, "schedule_view", json!({ "id": "  " }));
+    assert_eq!(rejected["code"], "invalid_rule");
 }
 
 #[test]

@@ -19,7 +19,7 @@ pub const CLAUDE_EVENTS: &[&str] = &[
     "SessionEnd",
     "Notification",
     "ConfigChange",
-    // 预留扩展点：onion 无 cwd 切换 / 文件 watcher，无 dispatch 点（解析注册但不触发）。
+    // CwdChanged / FileChanged 已接线派发（WorkingDir / WorkspaceChanged durable 事件）。
     "CwdChanged",
     "FileChanged",
 ];

@@ -50,6 +50,14 @@ pub fn settings_file(root: &Path) -> PathBuf {
     root.join("settings.json")
 }
 
+/// 输入历史文件路径：`<root>/history.jsonl`（每行一个 JSON 字符串）。
+///
+/// 跨前端共享（TUI 与 REPL 同一份），对齐 `~/.claude/history.jsonl` 语义；
+/// 每行独立 JSON 编码，多行输入中的 `\n` 不会破坏行式存储。
+pub fn history_file(root: &Path) -> PathBuf {
+    root.join("history.jsonl")
+}
+
 /// 日志目录：`<root>/logs`。
 pub fn logs_dir(root: &Path) -> PathBuf {
     root.join("logs")

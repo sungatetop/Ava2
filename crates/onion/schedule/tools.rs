@@ -59,6 +59,7 @@ impl ScheduleToolSet {
         let handles = self.handles.clone();
         registry.register(Arc::new(ScheduleCreateTool { handles: handles.clone() }));
         registry.register(Arc::new(ScheduleListTool { handles: handles.clone() }));
+        registry.register(Arc::new(ScheduleViewTool { handles: handles.clone() }));
         registry.register(Arc::new(ScheduleUpdateTool { handles: handles.clone() }));
         registry.register(Arc::new(ScheduleDeleteTool { handles }));
     }
@@ -245,6 +246,53 @@ impl ToolPort for ScheduleListTool {
                 })
                 .collect();
             Ok(vec![text_block(Value::Array(values))])
+        })
+    }
+}
+
+/// schedule_view：查看单条提醒（含已停用）。
+struct ScheduleViewTool {
+    handles: ScheduleHandles,
+}
+
+impl ToolPort for ScheduleViewTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "schedule_view".to_string(),
+            description: "Read one reminder by id in the current session, including inactive ones. \
+                Returns the record with its state and delivery mode."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "id": { "type": "string", "description": "Exact schedule id." } },
+                "required": ["id"]
+            }),
+        }
+    }
+
+    fn execute(&self, call: ToolCall, _cancel: CancellationToken) -> BoxFuture<Result<Vec<ContentBlock>, String>> {
+        let handles = self.handles.clone();
+        Box::pin(async move {
+            let id = call.input.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            if id.trim().is_empty() {
+                return Ok(vec![text_block(json!({
+                    "code": "invalid_rule",
+                    "message": "schedule_view id must be non-empty without surrounding whitespace."
+                }))]);
+            }
+            match handles.service.view(&id) {
+                Some(view) => {
+                    let mut value = view_value(&view);
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("state".to_string(), json!(state_label(view.state)));
+                        obj.insert("delivery_mode".to_string(), json!("host"));
+                    }
+                    Ok(vec![text_block(value)])
+                }
+                None => Ok(vec![text_block(json!({
+                    "id": id, "code": "schedule_not_found"
+                }))]),
+            }
         })
     }
 }

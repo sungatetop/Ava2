@@ -20,6 +20,7 @@ use std::sync::{Arc, RwLock};
 
 use tokio_util::sync::CancellationToken;
 
+use super::oneshot::{MAX_CAPTURE_BYTES, capture, drain_captures};
 use super::{ExecOutcome, ShellDialect};
 use crate::approval::{ApprovalConfig, SandboxLevel};
 use crate::waterfall::BoxFuture;
@@ -27,13 +28,15 @@ use crate::waterfall::BoxFuture;
 /// 沙箱执行端口。实现方负责 spawn `onion-sandbox` exe 并解析 JSON 结果。
 pub trait SandboxRunner: Send + Sync {
     /// 在 OS 沙箱内执行一次性命令。`cwd` 为工作目录（workspace-write 模式的可写根）；
-    /// `mode` 为一次性沙箱级覆盖（`None` = 取配置的当前预设级）。
+    /// `mode` 为一次性沙箱级覆盖（`None` = 取配置的当前预设级）；`timeout` / `cancel`
+    /// 语义与直通执行一致（超时或取消时 kill 沙箱进程，不得悬挂）。
     fn exec(
         &self,
         dialect: ShellDialect,
         command: &str,
         cwd: Option<&std::path::Path>,
         mode: Option<SandboxLevel>,
+        timeout: Option<std::time::Duration>,
         cancel: CancellationToken,
     ) -> BoxFuture<Result<ExecOutcome, String>>;
 }
@@ -106,7 +109,8 @@ impl SandboxRunner for ProcessSandboxRunner {
         command: &str,
         cwd: Option<&std::path::Path>,
         mode: Option<SandboxLevel>,
-        _cancel: CancellationToken,
+        timeout: Option<std::time::Duration>,
+        cancel: CancellationToken,
     ) -> BoxFuture<Result<ExecOutcome, String>> {
         let config = self.config.clone();
         let command = command.to_string();
@@ -128,47 +132,105 @@ impl SandboxRunner for ProcessSandboxRunner {
             cmd.stdin(std::process::Stdio::null());
             cmd.stdout(std::process::Stdio::piped());
             cmd.stderr(std::process::Stdio::piped());
+            // 超时 / 取消路径要 kill 沙箱进程（其 Job Object kill-on-close 才会收尾），
+            // drop 兜底防悬挂。
+            cmd.kill_on_drop(true);
 
-            let output = cmd.output().await.map_err(|error| {
+            let mut child = cmd.spawn().map_err(|error| {
                 format!("failed to start sandbox {}: {error}", config.executable.display())
             })?;
-            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            // stdout 是 JSON 结果；若解析失败则按普通输出处理（不阻断）。
-            let result: Option<SandboxResult> = serde_json::from_str(&stdout).ok();
-            let (exit_code, body, sandbox_denied) = match result {
-                Some(result) => (
-                    result.exit_code,
-                    if result.stdout.is_empty() {
-                        result.stderr
-                    } else {
-                        result.stdout
-                    },
-                    result.sandbox_denied,
-                ),
-                None => (output.status.code().unwrap_or(-1), stdout, false),
-            };
-            // 沙箱拒绝（写越界/只读写）：以模型可见标记返回，上层联动升级审批。
-            if sandbox_denied {
-                return Ok(ExecOutcome {
-                    exit_code,
-                    stdout: format!("[sandbox: command denied under {mode} mode]{body}"),
-                    stderr: String::new(),
-                    truncated: false,
-                    timed_out: false,
-                    job_id: None,
-                    sandbox_denied: true,
-                });
+            // 双流捕获移入独立任务并发排空（死锁防御与直通路径同策略，
+            // 见 `oneshot.rs` 注释：wait 不排空管道，须后台持续读）。
+            let out_task = tokio::spawn(capture(child.stdout.take(), MAX_CAPTURE_BYTES));
+            let err_task = tokio::spawn(capture(child.stderr.take(), MAX_CAPTURE_BYTES));
+
+            // 等待退出 / 取消 / 超时 三路竞速（与 OneshotExecutor 同策略）。
+            enum Wait {
+                Exit,
+                Cancelled,
+                TimedOut,
             }
-            Ok(ExecOutcome {
-                exit_code,
-                stdout: body,
-                stderr,
-                truncated: false,
-                timed_out: false,
-                job_id: None,
-                sandbox_denied: false,
-            })
+            let wait = match timeout {
+                Some(timeout) => {
+                    tokio::select! {
+                        _ = cancel.cancelled() => Wait::Cancelled,
+                        _ = tokio::time::sleep(timeout) => Wait::TimedOut,
+                        status = child.wait() => {
+                            let (out, err) = drain_captures(out_task, err_task).await;
+                            return Ok(finish_sandbox(&mode, status, out.0, err.0));
+                        }
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        _ = cancel.cancelled() => Wait::Cancelled,
+                        status = child.wait() => {
+                            let (out, err) = drain_captures(out_task, err_task).await;
+                            return Ok(finish_sandbox(&mode, status, out.0, err.0));
+                        }
+                    }
+                }
+            };
+
+            // 取消或超时：kill 沙箱进程并回收输出。onion-sandbox 被杀时不会再输出
+            // JSON（它在进程末尾才写），以说明性正文返回保持模型可见。
+            let _ = child.kill().await;
+            let status = child.wait().await;
+            let (out, err) = drain_captures(out_task, err_task).await;
+            let mut outcome = finish_sandbox(&mode, status, out.0, err.0);
+            outcome.exit_code = -1;
+            outcome.timed_out = matches!(wait, Wait::TimedOut);
+            if outcome.stdout.is_empty() {
+                outcome.stdout = match wait {
+                    Wait::TimedOut => format!("[sandbox: command timed out and was killed ({mode} mode)]"),
+                    _ => "[sandbox: command cancelled]".to_string(),
+                };
+            }
+            Ok(outcome)
         })
+    }
+}
+
+/// 沙箱进程结束后拼装结果：解析 `onion-sandbox` 的 JSON 输出；解析失败按普通
+/// 输出处理（不阻断）。`sandbox_denied` 以模型可见标记返回，上层联动升级审批。
+fn finish_sandbox(
+    mode: &str,
+    status: Result<std::process::ExitStatus, std::io::Error>,
+    stdout: String,
+    stderr: String,
+) -> ExecOutcome {
+    let exit = status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+    let result: Option<SandboxResult> = serde_json::from_str(&stdout).ok();
+    let (exit_code, body, sandbox_denied) = match result {
+        Some(result) => (
+            result.exit_code,
+            if result.stdout.is_empty() {
+                result.stderr
+            } else {
+                result.stdout
+            },
+            result.sandbox_denied,
+        ),
+        None => (exit, stdout, false),
+    };
+    if sandbox_denied {
+        return ExecOutcome {
+            exit_code,
+            stdout: format!("[sandbox: command denied under {mode} mode]{body}"),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+            job_id: None,
+            sandbox_denied: true,
+        };
+    }
+    ExecOutcome {
+        exit_code,
+        stdout: body,
+        stderr,
+        truncated: false,
+        timed_out: false,
+        job_id: None,
+        sandbox_denied: false,
     }
 }

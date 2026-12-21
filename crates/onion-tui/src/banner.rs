@@ -44,7 +44,7 @@ pub fn banner_lines(cwd: &str, model: &str) -> Vec<Line> {
         format!(">> cwd: {cwd}")
     )));
     lines.push(Line::plain(
-        ">> Esc 退出 · Ctrl+M 切换模型 · Ctrl+R 推理 · Ctrl+E 工具 · Ctrl+U 清屏",
+        ">> Esc 退出 · Ctrl+M 切换模型 · Ctrl+R 搜历史 · Ctrl+T 推理 · Ctrl+E 工具 · Ctrl+U 清屏",
     ));
     lines.push(Line::plain(String::new()));
     lines

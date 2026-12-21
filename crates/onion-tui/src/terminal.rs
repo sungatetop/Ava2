@@ -47,27 +47,43 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    /// 进入 alternate screen + raw mode + 鼠标捕获 + 隐藏光标。
+    /// 进入 alternate screen + raw mode + 鼠标捕获 + bracketed paste + 隐藏光标。
     ///
     /// 鼠标捕获：滚轮事件进应用（alternate screen 无 scrollback，不捕获则
     /// 滚轮无处可去）；文本选择需 Shift+拖拽（终端标准约定）。
+    ///
+    /// bracketed paste：开启后终端把一次粘贴作为**单个** `Event::Paste` 投递
+    /// （含多行原文），避免逐字符经按键通道被误当编辑指令/触发提交。
     pub fn enter() -> io::Result<Self> {
         use crossterm::cursor::Hide;
-        use crossterm::event::EnableMouseCapture;
+        use crossterm::event::{EnableBracketedPaste, EnableMouseCapture};
         use crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
         enable_raw_mode()?;
         // crossterm 的 execute!(stdout, ...) 一次写多命令（减少闪烁）。
-        crossterm::execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, Hide)?;
+        crossterm::execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste,
+            Hide
+        )?;
         Ok(Self { stdout: io::stdout() })
     }
 
-    /// restore：leave alternate screen + disable raw mode + 关鼠标捕获 + show cursor。
+    /// restore：leave alternate screen + disable raw mode + 关鼠标捕获 + 关
+    /// bracketed paste + show cursor。
     pub fn restore(&mut self) -> io::Result<()> {
         use crossterm::cursor::Show;
-        use crossterm::event::DisableMouseCapture;
+        use crossterm::event::{DisableBracketedPaste, DisableMouseCapture};
         use crossterm::terminal::{LeaveAlternateScreen, disable_raw_mode};
         disable_raw_mode()?;
-        crossterm::execute!(self.stdout, LeaveAlternateScreen, DisableMouseCapture, Show)?;
+        crossterm::execute!(
+            self.stdout,
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            Show
+        )?;
         self.stdout.flush()
     }
 }
@@ -90,10 +106,16 @@ pub fn install_panic_hook() {
 /// 即时 restore（供 panic hook / 退出路径调用）。
 pub fn restore_now() -> io::Result<()> {
     use crossterm::cursor::Show;
-    use crossterm::event::DisableMouseCapture;
+    use crossterm::event::{DisableBracketedPaste, DisableMouseCapture};
     use crossterm::terminal::{LeaveAlternateScreen, disable_raw_mode};
     disable_raw_mode()?;
-    crossterm::execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture, Show)?;
+    crossterm::execute!(
+        io::stdout(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        Show
+    )?;
     io::stdout().flush()
 }
 

@@ -1,4 +1,4 @@
-//! `kernel` 模块单元测试（经 `#[path]` 挂载为兄弟测试模块）。
+﻿//! `kernel` 模块单元测试（经 `#[path]` 挂载为兄弟测试模块）。
 //! FakeLlm 脚本驱动，无网络：①纯文本单 step ②工具欠请求续跑 ③steer 落下一 step
 //! ④pre-step reject 空轮 ⑤预取消不提交 user。
 
@@ -134,8 +134,12 @@ fn test_config() -> Config {
         workspace_enabled: false,
         workspace_max_bytes: 65_536,
         approval_preset: "workspace-write".to_string(),
+        approval_policy: None,
+        extra_writable_dirs: Vec::new(),
         allow_parallel_in_progress: false,
         web_search_base_url: String::new(),
+        web_search_provider: "anthropic".to_string(),
+        web_search_api_key: String::new(),
         web_search_model: String::new(),
         web_search_max_results: 8,
         web_search_max_queries: 4,
@@ -152,6 +156,12 @@ fn test_config() -> Config {
         subagent_model_selection: None,
         agent_team: None,
         a2a_token: None,
+        prompt_cache_key: true,
+        time_context: false,
+        output_schema: None,
+        allowed_tools: None,
+        disallowed_tools: Vec::new(),
+        append_system_prompt: None,
     }
 }
 
@@ -197,6 +207,7 @@ fn tags(runtime: &Runtime) -> Vec<String> {
             SessionEvent::CompactionSummary { .. } => "compaction_summary".to_string(),
             SessionEvent::CompactionEnd { .. } => "compaction_end".to_string(),
             SessionEvent::CompactionPruned { .. } => "compaction_pruned".to_string(),
+            SessionEvent::ImageOffload { .. } => "image_offload".to_string(),
             SessionEvent::HookInvoked { .. } => "hook_invoked".to_string(),
             SessionEvent::HookResult { .. } => "hook_result".to_string(),
             SessionEvent::WorkspaceInstructions { .. } => "workspace_instructions".to_string(),

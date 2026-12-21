@@ -334,9 +334,87 @@ pub fn confine_to_sandbox(risk: ToolRisk, sandboxed: bool) -> ToolRisk {
 /// 段切分与引号剥离复用静态分类的同款逻辑（引号内的 URL 等不参与判定）。
 fn is_network_command(command: &str) -> bool {
     let unquoted = strip_quoted(&command.trim().to_lowercase());
-    split_segments(&unquoted)
-        .iter()
-        .any(|seg| NETWORK_COMMANDS.iter().any(|entry| matches_entry(seg.trim(), entry)))
+    split_segments(&unquoted).iter().any(|seg| {
+        // PowerShell 赋值前缀（`$r = Invoke-WebRequest …`）会遮蔽命令首词，先剥离。
+        let seg = strip_pwsh_assignment(seg.trim());
+        NETWORK_COMMANDS.iter().any(|entry| matches_entry(seg, entry))
+    })
+}
+
+/// 回环请求豁免：命令中所有显式 HTTP(S) 目标均为本机回环字面量时，网络升级判定
+/// 放行。背景：creator 闭环必须调 sidecar REST（`http://127.0.0.1:9800/v1/apps/…`），
+/// 若网络命令一律升级，每次安装/验证都会挂人工复决（冒烟实测 25 次工具调用中
+/// 5 次人工裁决全部源于此）。回环目标是同一信任域（sidecar 自身），无外网裸奔风险。
+///
+/// fail-closed 边界（任一命中即不豁免，维持升级）：
+/// - 命令中不含任何 http(s) URL——`ssh 127.0.0.1` / `npm install` 等无 URL 网络
+///   命令不受豁免；
+/// - 存在任一非回环 URL（回环与非回环混用按最严者处理）；
+/// - 携带可劫持连接目标的参数：代理（`-x` / `--proxy*` / `--socks*` / `-Proxy`）
+///   与重定向（`--connect-to` / `--resolve` / `--dns-servers` / `--preproxy`）。
+///
+/// URL 提取在原文（lowercase，引号不剥离）上进行：引号内的 URL 同样是请求目标
+/// （`curl "http://…"`）；body 等参数值中的非回环 URL 只会引入保守误升级
+/// （fail-closed 方向）。URL 藏在变量拼接 / 编码等无法静态还原的形态下提取不到，
+/// 同样维持升级。
+fn is_loopback_request(command: &str) -> bool {
+    let raw = command.trim();
+    // 代理 / 连接重定向参数守卫。短参 `-x` 大小写敏感（curl 中 `-X` 是请求方法，
+    // 高频于 POST，不可误伤）；长参大小写不敏感（PS cmdlet 的 `-Proxy` 等价）。
+    let guarded = raw.split_whitespace().any(|t| {
+        t == "-x" || {
+            let lt = t.to_lowercase();
+            lt.starts_with("--proxy")
+                || lt.starts_with("--socks")
+                || lt.starts_with("-proxy")
+                || lt.starts_with("--connect-to")
+                || lt.starts_with("--resolve")
+                || lt.starts_with("--dns-servers")
+                || lt.starts_with("--preproxy")
+        }
+    });
+    if guarded {
+        return false;
+    }
+    let cmd = raw.to_lowercase();
+    let mut base = 0;
+    let mut has_url = false;
+    while let Some((rel, scheme_len)) = next_http_scheme(&cmd[base..]) {
+        let rest = &cmd[base + rel + scheme_len..];
+        let end = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\\' | '\'' | '"' | '<' | '>')
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..end];
+        // userinfo 剥离（`user:pass@host` 取 @ 之后）；IPv6 方括号形式剥端口取方括号内。
+        let host_part = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if let Some(inner) = host_part.strip_prefix('[') {
+            inner.split(']').next().unwrap_or(inner)
+        } else {
+            host_part.split(':').next().unwrap_or(host_part)
+        };
+        let loopback =
+            host == "localhost" || host == "::1" || host == "0.0.0.0" || host.starts_with("127.");
+        if !loopback {
+            return false;
+        }
+        has_url = true;
+        base += rel + scheme_len + end;
+    }
+    has_url
+}
+
+/// 返回文本中下一个 `http://` 或 `https://` 的出现位置与 scheme 长度（两者取较早）。
+fn next_http_scheme(text: &str) -> Option<(usize, usize)> {
+    let http = text.find("http://").map(|pos| (pos, "http://".len()));
+    let https = text.find("https://").map(|pos| (pos, "https://".len()));
+    match (http, https) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 /// dsh web ui 对齐的 shell 风险判定（执行时强制优先，静态分类只补沙箱盲区）：
@@ -345,8 +423,10 @@ fn is_network_command(command: &str) -> bool {
 ///   字符串级前置审批）；未识别命令、命令替换 / 脚本块、文件重定向、危险参数
 ///   （`-delete` / `-exec`）等静态不可判定的情形按 [`ToolRisk::WorkspaceWrite`]
 ///   放行，越界写在运行时被 OS 沙箱拒绝后走既有的 `sandbox_denied` → 升级审批
-///   流程。唯一保留的前置升级是**网络命令**——onion 沙箱不做网络遏制，放行即
-///   无遏制的裸网络访问（对 dsh 的显式收窄，见模块文档）。
+///   流程。唯一保留的前置升级是**非回环网络命令**——onion 沙箱不做网络遏制，放行
+///   即无遏制的裸网络访问（对 dsh 的显式收窄，见模块文档）；指向本机回环字面量的
+///   HTTP(S) 请求豁免升级（同一信任域，creator 闭环调 sidecar REST 不再逐次人工
+///   复决，见 [`is_loopback_request`]）。
 /// - **沙箱未就位**（未部署 `onion-sandbox` / Linux·macOS 未实现 / 后台执行器）：
 ///   维持 fail-closed——无强制遏制时免审批直通不成立，全部收敛为升级审批。
 pub fn classify_shell_risk(command: &str, sandboxed: bool) -> ToolRisk {
@@ -354,7 +434,7 @@ pub fn classify_shell_risk(command: &str, sandboxed: bool) -> ToolRisk {
     if !sandboxed {
         return confine_to_sandbox(static_risk, false);
     }
-    if is_network_command(command) {
+    if is_network_command(command) && !is_loopback_request(command) {
         return ToolRisk::Escalating;
     }
     match static_risk {
@@ -409,10 +489,12 @@ const WORKSPACE_WRITE_COMMANDS: &[&str] = &[
 ];
 
 /// 网络访问命令（命中即升级）：请求外网 / 变更远端状态，沙箱不做网络遏制，
-/// 必须由人工确认后放行。
+/// 必须由人工确认后放行。匹配侧容忍 `.exe` 后缀与 PowerShell 赋值前缀
+/// （见 [`matches_entry`] / [`strip_pwsh_assignment`]）。
 const NETWORK_COMMANDS: &[&str] = &[
     "curl", "wget", "ssh", "scp", "sftp", "ftp", "telnet", "nc", "ncat", "aria2c",
     "invoke-webrequest", "iwr", "invoke-restmethod", "irm", "start-bitstransfer",
+    "test-netconnection", "test-connection",
     "npm install", "npm i", "npm ci", "npm add", "npm publish", "npm update",
     "pnpm install", "pnpm i", "pnpm add", "yarn install", "yarn add",
     "pip install", "pip3 install", "uv pip install", "uv add", "poetry add",
@@ -487,14 +569,46 @@ fn classify_segment(seg: &str) -> Option<ToolRisk> {
 }
 
 /// 白名单条目匹配：单词条目比首词；多词条目（如 `git status` / `cargo test`）按
-/// 词边界前缀匹配，防 `git statusx` / `cargo testing` 之类误命中。
+/// 词边界前缀匹配，防 `git statusx` / `cargo testing` 之类误命中。Windows 惯用的
+/// `.exe` 后缀形态（`curl.exe` / `npm.exe install`）在段首词与条目两侧归一。
 fn matches_entry(seg: &str, entry: &str) -> bool {
+    let entry = strip_exe(entry);
     if entry.contains(' ') {
-        seg.strip_prefix(entry)
+        let first_end = seg.find(char::is_whitespace).unwrap_or(seg.len());
+        let normalized = format!("{}{}", strip_exe(&seg[..first_end]), &seg[first_end..]);
+        normalized
+            .strip_prefix(entry)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
     } else {
-        seg.split_whitespace().next() == Some(entry)
+        seg.split_whitespace().next().is_some_and(|first| strip_exe(first) == entry)
     }
+}
+
+/// 剥离 Windows 可执行名惯用的 `.exe` 后缀（词表以裸名收录，两侧归一匹配）。
+fn strip_exe(word: &str) -> &str {
+    word.strip_suffix(".exe").unwrap_or(word)
+}
+
+/// 剥离段首的 PowerShell 赋值前缀（`$r = curl …` / `$r=irm …` / `$a = $b = …`）：
+/// 赋值左侧变量名会遮蔽真正的命令首词，网络盲区判定须穿透到命令本身。`==` 是
+/// 比较运算不剥离，`+=` 复合赋值剥离。bash 无此语法；误剥离只会放宽升级方向
+/// （fail-closed 安全侧），故仅用于网络判定而不动静态白名单分类。
+fn strip_pwsh_assignment(seg: &str) -> &str {
+    let mut cur = seg;
+    while let Some(rest) = cur.strip_prefix('$') {
+        let Some(pos) = rest.find('=') else {
+            return cur;
+        };
+        let name = rest[..pos].trim_end();
+        let name = name.strip_suffix('+').unwrap_or(name);
+        let valid_name = !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':');
+        if !valid_name || rest[pos + 1..].starts_with('=') {
+            return cur;
+        }
+        cur = rest[pos + 1..].trim_start();
+    }
+    cur
 }
 
 /// 处理段内重定向：fd 复制（`2>&1` / `1>&2`，无文件效果）与 null 黑洞目标

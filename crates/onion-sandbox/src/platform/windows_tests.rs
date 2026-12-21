@@ -37,3 +37,23 @@ fn quotes_arguments_with_spaces() {
     assert_eq!(quote_windows_arg("a b"), "\"a b\"");
     assert_eq!(quote_windows_arg(""), "\"\"");
 }
+
+#[test]
+fn large_output_does_not_deadlock() {
+    // 大输出（远超匿名管道约 4KB 缓冲）须完整返回：若先 wait 后 read，子进程写满
+    // 管道阻塞、父进程永等，本测试将无限挂起。用只读档避免落工作区写授权。
+    let request = SandboxExecRequest {
+        mode: SandboxMode::ReadOnly,
+        program: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
+        cwd: std::env::temp_dir(),
+        command: vec![
+            "-NoProfile".into(),
+            "-Command".into(),
+            "1..3000 | ForEach-Object { \"line-$_\" }".into(),
+        ],
+    };
+    let result = run_sandboxed(&request).expect("sandboxed powershell should run");
+    assert_eq!(result.exit_code, 0);
+    assert!(result.stdout.contains("line-3000"), "tail of large output must be captured");
+    assert!(result.stdout.contains("line-1"), "head of large output must be captured");
+}

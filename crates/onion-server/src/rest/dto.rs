@@ -279,6 +279,24 @@ pub(crate) struct HealthInfo {
     pub model: String,
 }
 
+/// 斜杠命令目录条目（`onion::command::COMMANDS` 的线上投影）。
+///
+/// 前端据此渲染命令菜单与帮助文本，不再各自维护一份命令名/别名表。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CommandSpecInfo {
+    /// 规范命令名（不带前导 `/`）。
+    pub name: &'static str,
+    /// 中文别名（解析时归一为 `name`）。
+    pub aliases: &'static [&'static str],
+    /// 展示用法（含前导 `/`）。
+    pub usage: &'static str,
+    /// 一句话描述。
+    pub summary: &'static str,
+    /// 执行归属：`host` = 边车执行；`ui` = 前端实现。
+    pub scope: &'static str,
+}
+
 /// `GET /v1/meta`。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -291,6 +309,8 @@ pub(crate) struct MetaInfo {
     pub features: Vec<&'static str>,
     /// 实例身份标识（env `ONION_INSTANCE_ID`，缺省 `default`）。
     pub instance_id: String,
+    /// 斜杠命令目录（唯一权威定义来自 `onion::command`）。
+    pub commands: Vec<CommandSpecInfo>,
 }
 
 /// 对端实例条目（`ONION_A2A_PEERS` 静态实例表）。

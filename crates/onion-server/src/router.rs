@@ -83,6 +83,17 @@ pub(crate) fn build_router(state: RouterState) -> axum::Router {
             require_a2a_token,
         ));
     let mut app = public.merge(operator).merge(a2a);
+    // 统一 RPC 面（`/rpc*`）：JSON-RPC 2.0 over HTTP，与 `/v1` REST 并存。
+    // 与运维面同信任域（同一令牌校验）。
+    let rpc = axum::Router::new()
+        .route("/rpc", post(crate::rpc_endpoint::handle))
+        .route("/rpc/events", get(crate::rpc_endpoint::events))
+        .route("/rpc/ws", get(crate::rpc_endpoint::ws))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_token,
+        ));
+    app = app.merge(rpc);
     // 入站 webhook 面（`/webhooks/*`）：不认运维令牌，改由事件源签名验证
     // （GitHub HMAC-SHA256），body 上限防大包。
     let webhooks = axum::Router::new()

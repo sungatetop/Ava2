@@ -88,6 +88,47 @@ impl McpServerConfig {
         }
     }
 
+    /// 配置的 JSON 投影（[`parse_server`] 的逆运算，同一 key 契约）。
+    ///
+    /// 供运维面（`onion-cli mcp`）读出与回写配置：空字段一律省略
+    /// （`args` / `env` / `headers` / `cwd`），保证 `to_value` → [`parse_servers`]
+    /// 往返等价，且落盘内容与手写配置同形。
+    pub fn to_value(&self) -> Value {
+        let mut object = serde_json::Map::new();
+        object.insert("transport".to_string(), json!(self.transport_kind()));
+        object.insert("serverName".to_string(), json!(self.server_name()));
+        match self {
+            McpServerConfig::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+                tool_call_timeout_ms,
+                ..
+            } => {
+                object.insert("command".to_string(), json!(command));
+                if !args.is_empty() {
+                    object.insert("args".to_string(), json!(args));
+                }
+                if !env.is_empty() {
+                    object.insert("env".to_string(), json!(env));
+                }
+                if let Some(cwd) = cwd {
+                    object.insert("cwd".to_string(), json!(cwd.display().to_string()));
+                }
+                object.insert("toolCallTimeoutMs".to_string(), json!(tool_call_timeout_ms));
+            }
+            McpServerConfig::StreamableHttp { url, headers, tool_call_timeout_ms, .. } => {
+                object.insert("url".to_string(), json!(url));
+                if !headers.is_empty() {
+                    object.insert("headers".to_string(), json!(headers));
+                }
+                object.insert("toolCallTimeoutMs".to_string(), json!(tool_call_timeout_ms));
+            }
+        }
+        Value::Object(object)
+    }
+
     /// 展开 transport 字段中的 `${credential:NAME}` 引用：
     /// stdio 的 command/args/env/cwd 与 http 的
     /// url/headers 全部参与。连接前按次调用；未配置的引用即

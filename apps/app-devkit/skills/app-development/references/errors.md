@@ -18,7 +18,7 @@
 1. 先跑 `npm run check:contracts`——多数 manifest / 入口 / contributes 问题在校验期就能暴露。
 2. 对照上表修正 manifest 或目录结构。
 3. 运行期 `failed`（清单合法但 setup 抛错 / 越权注入）：失败原因展示在应用管理面板，修正后 `overwrite: true` 重装。
-4. 装上了但页面无变化：确认浏览器访问的是 `http://localhost:1420/`，再确认 App 未被 `enabled: false` 停用（`GET /v1/apps` 看 `enabled`）。
+4. 装上了但页面无变化：在 App 管理（我的应用）面板点「刷新」重新同步登记表，再确认 App 未被 `enabled: false` 停用（`GET /v1/apps` 看 `enabled`）。
 
 ## 运行期外联报错（非 app_* 错误码）
 

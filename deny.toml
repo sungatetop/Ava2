@@ -1,0 +1,78 @@
+# cargo-deny 配置（onion / ava2 workspace）。
+# 运行：cargo deny check
+#
+# 治理三条：许可证白名单、依赖禁用与多版本检测、源可信（拒绝未知 registry / git）。
+# 新增依赖若命中 deny 规则，须先评估并在本文件显式登记理由，不允许在 crate 内绕过。
+
+[graph]
+all-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+# 安全公告豁免：每条须注明依赖路径与移除条件。
+# 原则：真漏洞（vulnerability）优先升级依赖，不允许登记豁免；
+# 仅「unmaintained」这类无补丁可选的信息类公告允许在此登记。
+ignore = [
+    # chrono 全线 unmaintained（2026-09-14 公告），无 patched 版本可升。
+    # 依赖路径：onion → chrono；rmcp → chrono（上游直连，本仓无法消除）。
+    # 移除条件：rmcp 放弃 chrono，或 onion 时间处理迁移到 jiff / time，
+    # 且 chrono-tz 一并迁移后，删除本条与下一条。
+    "RUSTSEC-2026-0543",
+    # chrono-tz 全线 unmaintained（同公告），无 patched 版本可升。
+    # 依赖路径：onion → chrono-tz（时区解析）。
+    # 移除条件：与上条同步——迁移到 jiff / time 的时区能力后删除。
+    "RUSTSEC-2026-0555",
+]
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "OpenSSL",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+ignore = false
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = [
+    # 异步 trait 一律用原生 RPITIT + 显式 Send 约束（见项目规范 5.2），
+    # 禁止以 async-trait 宏绕过 future 契约。第三方若确需，须在 wrappers 显式登记。
+    { crate = "async-trait", wrappers = [], reason = "traits must use native async methods with explicit Send bounds" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+required-git-spec = "rev"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []

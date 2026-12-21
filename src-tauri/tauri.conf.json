@@ -28,8 +28,7 @@
     "resources": [
       "resources/onion-server.exe",
       "resources/onion-sandbox.exe",
-      "resources/apps/*/manifest.json",
-      "resources/apps/*/main.js"
+      "resources/apps/**/*"
     ],
     "icon": [
       "icons/32x32.png",

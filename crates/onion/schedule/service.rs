@@ -65,6 +65,15 @@ impl ScheduleService {
         self.list(session_id).iter().map(|r| domain::schedule_view(r, now)).collect()
     }
 
+    /// 按 id 取单条模型视图（`schedule_view` 工具用；任意 status，含 inactive）。
+    ///
+    /// 与 [`Self::list_views`] 的差别：不按 session 过滤、不按 status 过滤——
+    /// 单条查看需要能看到已停用任务（对齐 dsh `schedule_view` 语义）。
+    pub fn view(&self, id: &str) -> Option<ScheduleView> {
+        let now = crate::session::epoch_millis() as i64;
+        self.store.get(id).map(|task| domain::schedule_view(&task.record, now))
+    }
+
     /// 全部 active/inactive 任务（含 session 绑定 + status）。
     pub fn catalog(&self) -> Vec<ScheduleTask> {
         self.store.all()

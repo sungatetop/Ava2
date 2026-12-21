@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/onion",
     "crates/onion-jobs",
+    "crates/onion-runtime",
+    "crates/onion-rpc",
     "crates/onion-cli",
     "crates/onion-tui",
     "crates/onion-sandbox",
@@ -82,8 +84,16 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 thiserror = "1"
 futures-util = "0.3"
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.6", features = ["cors"] }
+# 服务面 TLS（onion-server `--tls-cert/--tls-key`）：只启用 ring provider，
+# 与 reqwest / tokio-tungstenite 已引入的 provider 保持一致，避免双后端。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["server-auto", "service", "http1", "http2", "tokio"] }
 http = "1"
 uuid = { version = "1", features = ["v4", "v7"] }
 tracing = "0.1"
@@ -93,7 +103,11 @@ regex = "1"
 sha2 = "0.10"
 tokio-util = "0.7"
 # zip 解包（onion-server skill-hub 安装面：SkillHub 社区 zip → .onion/skills）。
-zip = { version = "2", default-features = false, features = ["deflate"] }
+# 必须 ≥9：2.x 存在 4 条 RUSTSEC（SUID/SGID 保留、符号链接逃逸、异常 size 中止进程），
+# 且该面解包的是外部下载的不可信 zip，不能豁免。
+zip = { version = "9", default-features = false, features = ["deflate"] }
+# 会话日志归档压缩（onion session_archive：超阈值日志压成 `.jsonl.zst`）。
+zstd = { version = "0.13", default-features = false }
 # 运行期可切换引用（onion model_target）。
 arc-swap = "1"
 base64 = "0.22"

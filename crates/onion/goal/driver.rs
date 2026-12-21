@@ -16,6 +16,15 @@ use super::types::{GoalBlockReason, GoalError};
 /// 模型自阻塞阈值（连续轮数上限，默认 3）。
 pub const BLOCKED_AFTER_CONSECUTIVE_ROUNDS: u32 = 3;
 
+/// 续轮输入：消息 + 已烘焙进消息的轮号（attempt 身份）。
+///
+/// 轮号必须原样回传给 [`GoalRoundDriver::record_round`]——它是 CAS 校验的
+/// 身份凭据，防止「旧消息配新轮号」的 race（旧 checkpoint 注入新 round）。
+pub struct ContinuationInput {
+    pub message: AgentMessage,
+    pub round: u32,
+}
+
 /// 续轮驱动：持有 GoalService + 父 inbox/session 接线槽 + subagent 互斥判据。
 pub struct GoalRoundDriver {
     service: Arc<GoalService>,
@@ -58,7 +67,10 @@ impl GoalRoundDriver {
 
     /// 构造下一轮输入消息（continuation prompt + GoalRound source 锚点）。
     /// 预算耗尽时返回 None 并触发 block（round-limit）。
-    pub fn continuation_input(&self) -> Option<AgentMessage> {
+    ///
+    /// 返回的 [`ContinuationInput::round`] 是烘焙进消息的轮号，调用方必须在
+    /// followup 前原样传给 [`Self::record_round`]（attempt 身份 CAS）。
+    pub fn continuation_input(&self) -> Option<ContinuationInput> {
         let view = self.service.view()?;
         if view.snapshot.phase != crate::goal::types::GoalPhase::Active {
             return None;
@@ -82,12 +94,15 @@ impl GoalRoundDriver {
         let prompt = continuation_prompt(&view.snapshot.objective, view.rounds_started, next_round);
         let mut message = AgentMessage::user(prompt);
         message.source = Some(source);
-        Some(message)
+        Some(ContinuationInput { message, round: next_round })
     }
 
     /// 记录本轮已真实进入历史（driver run 返回后调用）。
-    pub fn record_round(&self) -> Result<(), GoalError> {
-        self.service.record_round_entered()
+    ///
+    /// `round` 必须取自 [`Self::continuation_input`] 的返回值——CAS 校验它等于
+    /// `rounds_started + 1`，失配即拒绝（并发推进 / 旧 checkpoint 注入）。
+    pub fn record_round(&self, round: u32) -> Result<(), GoalError> {
+        self.service.record_round_entered(round)
     }
 
     /// D2：max-tokens 防无限续轮——轮因 max-tokens 结束（模型未收敛）时 disarm，

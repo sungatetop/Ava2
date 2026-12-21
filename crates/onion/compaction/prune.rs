@@ -126,17 +126,41 @@ pub fn replay_prune(message: &AgentMessage) -> Option<AgentMessage> {
     prune_tool_result(message)
 }
 
+/// 一次视图裁剪的完整报告：明细 + 两类变换各自的计数。
+///
+/// 两类变换分开计数是为了落**不同**的 durable 事件：文本裁剪记
+/// `compaction/pruned`，图片卸载记 `image/offload`（后者跨重放可推导，
+/// 不必每次请求重新估算）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    /// 被变换消息的明细（按输入切片索引升序）。
+    pub entries: Vec<PrunedEntry>,
+    /// 文本裁剪命中的消息数。
+    pub text_pruned: u32,
+    /// 图片卸载命中的消息数。
+    pub images_offloaded: u32,
+}
+
+impl PruneReport {
+    /// 是否发生了任何变换。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// 组合入口：先文本裁剪，估算仍超限再图片卸载（对齐 ava-server strategy.rs 调用序）。
 pub fn prune_view(
     messages: &[AgentMessage],
     limit_tokens: u64,
     overhead_tokens: u64,
-) -> (Vec<AgentMessage>, Vec<PrunedEntry>) {
+) -> (Vec<AgentMessage>, PruneReport) {
     let (view, text_entries) = prune_tool_results(messages);
     let (view, image_entries) = offload_images_until_fit(&view, overhead_tokens, limit_tokens);
     // 图片卸载的索引以文本裁剪后的 view 为基准（E1 段在先、E1.5 段在后）；
     // 文本裁剪明细的 price 是裁剪后消息的估算——同一消息若随后被图片卸载，
     // 其 price 需按卸载后形态重估（对齐 ava-server strategy.rs「明细合并入账」）。
+    let text_pruned = text_entries.len() as u32;
+    let images_offloaded = image_entries.len() as u32;
     let mut entries = text_entries;
     for entry in image_entries {
         if let Some(existing) = entries.iter_mut().find(|e| e.index == entry.index) {
@@ -146,7 +170,7 @@ pub fn prune_view(
         }
     }
     entries.sort_by_key(|e| e.index);
-    (view, entries)
+    (view, PruneReport { entries, text_pruned, images_offloaded })
 }
 
 /// 消息序列估算（`estimate_message` 求和）。

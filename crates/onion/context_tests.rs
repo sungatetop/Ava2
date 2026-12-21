@@ -77,7 +77,7 @@ fn derive_request_appends_pending() {
     let events = sample_events();
     let context = Context::project(&events, Vec::new());
     let pending = vec![AgentMessage::user("second turn")];
-    let draft = context.derive_request("model-x".to_string(), 1024, None, pending.clone(), true);
+    let draft = context.derive_request("model-x".to_string(), 1024, None, pending.clone(), true, None);
     assert_eq!(draft.model, "model-x");
     assert_eq!(draft.max_tokens, 1024);
     assert!(draft.starts_request_series);
@@ -86,7 +86,25 @@ fn derive_request_appends_pending() {
     assert_eq!(draft.messages.len(), 4);
     assert_eq!(draft.messages[3], pending[0]);
     // 重试路径：pending 为空则不重复
-    let retry_draft = context.derive_request("model-x".to_string(), 1024, None, Vec::new(), false);
+    let retry_draft = context.derive_request("model-x".to_string(), 1024, None, Vec::new(), false, None);
     assert_eq!(retry_draft.messages.len(), 3);
     assert!(!retry_draft.starts_request_series);
+}
+
+#[test]
+fn derive_request_carries_response_format() {
+    let context = Context::default();
+    let format = serde_json::json!({ "type": "json_object" });
+    let draft = context.derive_request(
+        "model-x".to_string(),
+        1024,
+        None,
+        Vec::new(),
+        true,
+        Some(format.clone()),
+    );
+    assert_eq!(draft.response_format, Some(format));
+    // 缺省：不约束输出。
+    let plain = context.derive_request("model-x".to_string(), 1024, None, Vec::new(), true, None);
+    assert!(plain.response_format.is_none());
 }

@@ -21,6 +21,9 @@ pub struct SessionCwd {
     root: PathBuf,
     /// 系统临时目录：写类路径的第二可写根（`writableRoots = [workspaceRoot, tmpdir()]`）。
     temp_root: PathBuf,
+    /// 额外可写根（`--add-dir` / 宿主显式授权目录）：与权限根、系统临时目录
+    /// 并列参与写类遏制；装配期固定，不参与 durable 重放。
+    extra_roots: Vec<PathBuf>,
     /// 当前有效目录：`ArcSwap` 读多写少，避免每次工具调用抢锁。
     cwd: ArcSwap<PathBuf>,
     /// 会话接线槽（durable 事件写入 + 重放恢复）。
@@ -34,6 +37,7 @@ impl SessionCwd {
             temp_root: normalize(&std::env::temp_dir()),
             cwd: ArcSwap::from_pointee(root.clone()),
             root,
+            extra_roots: Vec::new(),
             session: OnceLock::new(),
         }
     }
@@ -49,8 +53,30 @@ impl SessionCwd {
             temp_root: normalize(&std::env::temp_dir()),
             cwd: ArcSwap::from_pointee(start),
             root,
+            extra_roots: Vec::new(),
             session: OnceLock::new(),
         }
+    }
+
+    /// 追加额外可写根（`--add-dir` 语义）：绝对路径经词法归一化后加入，
+    /// 与权限根、系统临时目录并列为写类遏制边界。
+    ///
+    /// 调用方须保证 `path` 已是物理绝对路径；相对路径按当前有效目录展开，
+    /// 以便语法糖式调用仍可控。非目录路径不在此校验（装配期由 CLI 前置校验）。
+    pub fn with_extra_roots(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        for path in paths {
+            let absolute = if path.is_absolute() { path } else { self.current().join(path) };
+            let normalized = normalize(&absolute);
+            if !self.extra_roots.contains(&normalized) {
+                self.extra_roots.push(normalized);
+            }
+        }
+        self
+    }
+
+    /// 额外可写根（只读视图，顺序即装配顺序）。
+    pub fn extra_roots(&self) -> &[PathBuf] {
+        &self.extra_roots
     }
 
     /// 权限根（只读，恒定）。
@@ -74,12 +100,19 @@ impl SessionCwd {
     /// 「root 限定」语义——限制的是**最终位置**，不是表述形式）。
     pub fn resolve(&self, input: &str) -> Result<PathBuf, String> {
         let path = normalize(&self.current().join(input));
-        if !within(&path, &self.root) && !within(&path, &self.temp_root) {
+        if !self.is_writable(&path) {
             return Err(format!(
                 "path outside the permission root is not allowed: {input}"
             ));
         }
         Ok(path)
+    }
+
+    /// 是否落在可写根内（权限根 / 系统临时目录 / 额外可写根）。
+    fn is_writable(&self, path: &Path) -> bool {
+        within(path, &self.root)
+            || within(path, &self.temp_root)
+            || self.extra_roots.iter().any(|root| within(path, root))
     }
 
     /// 读类路径解析：相对路径基于当前有效目录，绝对路径直接使用，词法归一化后返回。

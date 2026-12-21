@@ -1,19 +1,19 @@
 //! `listeners` 模块单元测试（经 `#[path]` 挂载为兄弟测试模块）：
-//! ApprovalGate 审批流 + EnvInjector 环境基线注入。
+//! ApprovalGate 审批流 + EnvInjector 环境基线注入 + TimeContext 每轮时间帧。
 
 use std::sync::{Arc, RwLock};
 
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use super::{ApprovalConfig, ApprovalGate, ApprovalRequest, EnvInjector, ToolRisk};
+use super::{ApprovalConfig, ApprovalGate, ApprovalRequest, EnvInjector, TimeContext, ToolRisk};
 use crate::approval::{PresetSpec, SandboxLevel};
 use crate::inbox::Inbox;
-use crate::listener::{Listener, ListenerCtx, ToolAdmission};
+use crate::listener::{ClaimSource, ClaimedInput, Listener, ListenerCtx, PreStepDecision, ToolAdmission};
 use crate::session::{LiveEvent, SessionEvent, SessionLog};
 use crate::session_cwd::SessionCwd;
 use crate::types::ToolCall;
-use crate::waterfall::{BoxFuture, Next};
+use crate::waterfall::{BoxFuture, Next, fold};
 
 fn ctx() -> ListenerCtx {
     let session = Arc::new(SessionLog::in_memory());
@@ -234,4 +234,128 @@ fn env_injector_reports_session_cwd_not_process_cwd() {
         "baseline cwd must be the session cwd ({session_cwd_text}), got: {text}"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 构造一条工具结果事件（`is_error` 控制成败）。
+fn tool_result_event(name: &str, is_error: bool) -> LiveEvent {
+    LiveEvent::Durable(SessionEvent::ToolResult {
+        turn: 1,
+        step: 1,
+        result: crate::types::ToolResult {
+            tool_call_id: "c1".to_string(),
+            name: name.to_string(),
+            is_error,
+            content: Vec::new(),
+        },
+    })
+}
+
+/// RetryNudger 只在连续失败达到阈值时提醒一次：首次失败不打扰，
+/// 第 3 次命中 [3,5,8] 阶梯，第 4 次不再重复（去重）。
+#[test]
+fn retry_nudger_reminds_only_at_repeat_thresholds() {
+    let ctx = ctx();
+    let nudger = super::RetryNudger::new();
+    // 前两次失败：不提醒。
+    nudger.on_event(&ctx, &tool_result_event("read", true));
+    nudger.on_event(&ctx, &tool_result_event("read", true));
+    assert!(ctx.inbox.drain_next_step().is_empty(), "streak 1-2 must stay silent");
+    // 第 3 次：命中阈值，提醒一次。
+    nudger.on_event(&ctx, &tool_result_event("read", true));
+    let nudged = ctx.inbox.drain_next_step();
+    assert_eq!(nudged.len(), 1, "streak 3 must nudge exactly once");
+    assert!(nudged[0].text_content().contains("连续失败 3 次"));
+    // 第 4 次：不在阈值表内，不重复提醒。
+    nudger.on_event(&ctx, &tool_result_event("read", true));
+    assert!(ctx.inbox.drain_next_step().is_empty(), "streak 4 must not repeat");
+    // 第 5 次：命中下一档阈值。
+    nudger.on_event(&ctx, &tool_result_event("read", true));
+    assert_eq!(ctx.inbox.drain_next_step().len(), 1, "streak 5 must nudge again");
+}
+
+/// 成功或换工具即重置连续计数（避免跨工具误判为同一重复序列）。
+#[test]
+fn retry_nudger_resets_streak_on_success_or_tool_switch() {
+    let ctx = ctx();
+    let nudger = super::RetryNudger::new();
+    nudger.on_event(&ctx, &tool_result_event("read", true));
+    nudger.on_event(&ctx, &tool_result_event("read", true));
+    // 成功重置：再失败两次仍只有 streak 2，不提醒。
+    nudger.on_event(&ctx, &tool_result_event("read", false));
+    nudger.on_event(&ctx, &tool_result_event("read", true));
+    nudger.on_event(&ctx, &tool_result_event("read", true));
+    assert!(ctx.inbox.drain_next_step().is_empty(), "success must reset streak");
+    // 换工具重置：read 再失败一次（streak 3 会提醒，先清空），随后切到 grep
+    // 从 streak 1 起算，不提醒。
+    nudger.on_event(&ctx, &tool_result_event("read", true));
+    let _ = ctx.inbox.drain_next_step();
+    nudger.on_event(&ctx, &tool_result_event("grep", true));
+    assert!(ctx.inbox.drain_next_step().is_empty(), "tool switch must reset streak");
+}
+
+fn claim(source: ClaimSource) -> ClaimedInput {
+    ClaimedInput { turn: 1, step: 0, source, messages: Vec::new(), starts_request_series: true }
+}
+
+/// 单 listener 走 pre_step 瀑布到 terminal（把批次原样转成 Enter）。
+async fn run_time_context(input: ClaimedInput) -> PreStepDecision {
+    let listeners: Vec<Arc<dyn Listener>> = vec![Arc::new(TimeContext)];
+    fold(
+        &listeners,
+        ctx(),
+        input,
+        |input: ClaimedInput| {
+            Box::pin(async move {
+                PreStepDecision::Enter {
+                    messages: input.messages,
+                    starts_request_series: input.starts_request_series,
+                }
+            }) as BoxFuture<PreStepDecision>
+        },
+        |listener, ctx, req, next| listener.pre_step(ctx, req, next),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn time_context_appends_time_frame_on_turn_open() {
+    let PreStepDecision::Enter { messages, .. } = run_time_context(claim(ClaimSource::TurnOpen)).await
+    else {
+        panic!("开轮必须开 step");
+    };
+    assert_eq!(messages.len(), 1, "开轮只追加一条 <time/>");
+    let message = &messages[0];
+    assert_eq!(
+        message.source,
+        Some(crate::types::MessageSource::RuntimeContext),
+        "时间帧必须标记为 runtime-context，不冒充真实用户输入"
+    );
+    let text = message.text_content();
+    assert!(text.starts_with("<time "), "时间帧格式：{text}");
+    assert!(text.ends_with("\"/>"), "时间帧自闭合");
+    assert!(text.contains("local=\""), "须带本地时间：{text}");
+    assert!(text.contains("iso=\""), "须带 RFC3339：{text}");
+}
+
+#[tokio::test]
+async fn time_context_skips_next_step_claims() {
+    let PreStepDecision::Enter { messages, .. } = run_time_context(claim(ClaimSource::NextStep)).await
+    else {
+        panic!("续跑 step 必须照常进入");
+    };
+    assert!(messages.is_empty(), "工具续跑 step 不重复注入时间");
+}
+
+#[test]
+fn time_frame_renders_epoch_local_and_iso() {
+    use chrono::TimeZone;
+    let now = chrono::Local
+        .timestamp_millis_opt(1_700_000_000_000)
+        .single()
+        .expect("合法毫秒时间戳");
+    let message = super::time_context_message(now);
+    let text = message.text_content();
+    assert!(text.contains("epoch_ms=\"1700000000000\""), "epoch 需与工具时间戳同基准：{text}");
+    assert!(text.contains(" iso=\""), "iso 属性存在：{text}");
+    assert!(text.contains("local=\""), "local 属性存在：{text}");
 }

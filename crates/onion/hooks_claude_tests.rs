@@ -299,6 +299,54 @@ async fn notification_observation_fires_hook() {
 }
 
 #[tokio::test]
+async fn cwd_changed_observation_fires_hook() {
+    let session = in_memory_session();
+    let raw = config_with("CwdChanged", "echo moved");
+    let bridge = ClaudeCodeHooksListener::from_json(&raw, &SubstitutionVars::default(), session.clone())
+        .expect("parses");
+    bridge.on_event(
+        &ListenerCtx {
+            inbox: Arc::new(crate::inbox::Inbox::new(session.bus().clone())),
+            session: session.clone(),
+            state: String::new(),
+        },
+        &LiveEvent::Durable(SessionEvent::WorkingDir { cwd: "/tmp/next".to_string() }),
+    );
+    let (invoked, results) = wait_for_audit_pairs(&session, 1).await;
+    assert_eq!(invoked.len(), 1);
+    assert_eq!(results.len(), 1);
+    if let SessionEvent::HookInvoked { point, .. } = &invoked[0] {
+        assert_eq!(point, "CwdChanged");
+    }
+}
+
+#[tokio::test]
+async fn file_changed_observation_fires_hook() {
+    let session = in_memory_session();
+    let raw = config_with("FileChanged", "echo touched");
+    let bridge = ClaudeCodeHooksListener::from_json(&raw, &SubstitutionVars::default(), session.clone())
+        .expect("parses");
+    bridge.on_event(
+        &ListenerCtx {
+            inbox: Arc::new(crate::inbox::Inbox::new(session.bus().clone())),
+            session: session.clone(),
+            state: String::new(),
+        },
+        &LiveEvent::Durable(SessionEvent::WorkspaceChanged {
+            added: vec!["a.rs".to_string()],
+            removed: Vec::new(),
+            changed: vec!["b.rs".to_string()],
+        }),
+    );
+    let (invoked, results) = wait_for_audit_pairs(&session, 1).await;
+    assert_eq!(invoked.len(), 1);
+    assert_eq!(results.len(), 1);
+    if let SessionEvent::HookInvoked { point, .. } = &invoked[0] {
+        assert_eq!(point, "FileChanged");
+    }
+}
+
+#[tokio::test]
 async fn config_change_explicit_dispatch_fires_hook() {
     let session = in_memory_session();
     let raw = config_with("ConfigChange", "echo reloaded");

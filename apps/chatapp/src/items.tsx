@@ -1,13 +1,13 @@
 // 对话条目与待回填卡片的渲染组件。
 // 形态：用户消息为右对齐气泡；助手消息无气泡——轮次过程（思考 + 工具步骤，默认折叠）
 // 在上、markdown 正文在下、操作行 hover 显示复制；审批/计划/问询为卡片。
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, memo, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { AnswerInput } from "@ava-ai/app-sdk";
-import type { ChatItem, CommandItem, CompactionItem, PendingCard, ToolStep, TurnItem, TurnUsage, UserAttachment } from "./chat-types";
+import type { ChatItem, CommandItem, CompactionItem, NoticeItem, PendingCard, ToolStep, TurnItem, TurnUsage, UserAttachment } from "./chat-types";
 import { openInCanvas } from "./canvas-bridge";
-import { firstLine, formatCacheHitPercent, formatExactTokens, formatTokens, turnUsageOf, truncate, usageTotal } from "./format";
+import { firstLine, formatCacheHitPercent, formatExactTokens, formatTokens, toolInputSummary, turnUsageOf, truncate, usageTotal } from "./format";
 import { Popover } from "./popover";
 
 const ICON = {
@@ -114,7 +114,8 @@ export function itemAnchor(index: number): string {
 
 // ---- markdown ----
 
-function Markdown({ text }: { text: string }) {
+// memo：流式期间整列表每 token 重渲，markdown 重解析是最大热点——文本不变即跳过
+const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
     <div className="cc-md">
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ pre: CodeBlock }}>
@@ -122,7 +123,7 @@ function Markdown({ text }: { text: string }) {
       </ReactMarkdown>
     </div>
   );
-}
+});
 
 /** 代码块：语言条 + 复制 */
 function CodeBlock({ children }: { children?: ReactNode }) {
@@ -189,7 +190,8 @@ function ToolRow({ step }: { step: ToolStep }) {
     ? "运行中…"
     : todo
       ? todo.text
-      : firstLine(step.isError ? step.resultText ?? "" : step.inputText ?? "", 72);
+      : firstLine(step.isError ? step.resultText ?? "" : "", 72) ||
+        toolInputSummary(step.inputText, 72);
   return (
     <div className="cc-tool">
       <button
@@ -293,7 +295,9 @@ function latestParagraphFirstLine(text: string): string {
 
 /** 思考行（dsh web ui 对齐）：每段思考一个独立折叠行——
  *  收起时摘要取首行（流式中取最新完成段落首行）并剥离 ** 强调标记，
- *  流式摘要带 shimmer 微光；展开渲染完整 markdown（次级排版）。 */
+ *  流式摘要带 shimmer 微光；展开渲染完整 markdown（次级排版）。
+ *  标题与摘要之间用 2×2 分隔点（dsh ReasoningRow 的 `.separator`），
+ *  与工具行同构。 */
 function ReasoningRow({ thinking, live }: { thinking: string; live: boolean }) {
   const [open, setOpen] = useState(false);
   const summary = (live && !open ? latestParagraphFirstLine(thinking) : firstLineOf(thinking)).replaceAll(
@@ -307,8 +311,11 @@ function ReasoningRow({ thinking, live }: { thinking: string; live: boolean }) {
           <Icon d={ICON.chevron} />
         </span>
         <span className="cc-tool-name">{live ? "思考中" : "思考"}</span>
-        {!open && (
-          <span className={"cc-row-summary" + (live ? " cc-shimmer" : "")}>{summary}</span>
+        {!open && summary && (
+          <>
+            <span className="cc-tool-sep" aria-hidden="true" />
+            <span className={"cc-row-summary" + (live ? " cc-shimmer" : "")}>{summary}</span>
+          </>
         )}
       </button>
       {open && (
@@ -320,8 +327,22 @@ function ReasoningRow({ thinking, live }: { thinking: string; live: boolean }) {
   );
 }
 
+/** onion `TurnEnd.reason`（kernel.rs 的 `TurnEndReason::label`：completed /
+ *  cancelled / max-tokens / rejected: …）→ 折叠头状态词。
+ *  正常结束由「已完成」承载，取消由状态词承载，两者返回空串不重复展示；
+ *  其余非常态（达到 token 上限、被拒绝）才额外标注。 */
+function turnEndLabel(reason: string): string {
+  if (reason === "" || reason === "completed" || reason.startsWith("cancelled")) return "";
+  if (reason === "max-tokens") return "已达上限";
+  if (reason.startsWith("rejected")) return `被拒绝：${reason.slice("rejected:".length).trim()}`;
+  return reason;
+}
+
 /** 轮次过程区：33px 折叠头（已完成 · N 步 · reason / 处理中；token 用量在轮次末尾）。
- *  过程体按时间序交错渲染（dsh web ui 对齐）：思考段 i → 工具步骤 i → … → 末段思考。 */
+ *  过程体按时间序交错渲染（dsh web ui 对齐）：思考段 i → 工具步骤 i → … → 末段思考。
+ *  流式期间（收起态）额外 inline 渲一条「当前活动行」——正在执行的工具步骤，
+ *  否则末段思考的 shimmer 摘要；否则用户在轮次结束前只看得到一行「处理中…」，
+ *  思考与工具活动完全不可见（结束后一展开才突兀涌现）。 */
 function ProcessBlock({ item }: { item: TurnItem }) {
   const [open, setOpen] = useState(false);
   const live = item.streaming;
@@ -330,15 +351,17 @@ function ProcessBlock({ item }: { item: TurnItem }) {
   const meta = live
     ? "处理中…"
     : [
-        reason === "cancelled" ? "已取消" : "已完成",
+        reason.startsWith("cancelled") ? "已取消" : "已完成",
         steps > 0 ? `${steps} 步` : "",
-        reason === "cancelled" ? "" : reason,
+        turnEndLabel(reason),
       ]
         .filter(Boolean)
         .join(" · ");
   const hasThinking = item.thinkingSegs.some((s) => s.trim() !== "");
   const empty = !hasThinking && steps === 0;
   const tailSeg = item.thinkingSegs[steps] ?? "";
+  // 流式预览：优先仍在运行的步骤（没有运行中步骤时回退末段思考）
+  const activeStep = live ? [...item.steps].reverse().find((s) => s.running) : undefined;
   return (
     <div>
       <button
@@ -352,6 +375,16 @@ function ProcessBlock({ item }: { item: TurnItem }) {
         </span>
         <span className="cc-process-meta">{meta}</span>
       </button>
+      {/* 流式预览：仅在轮次进行中显示，轮次结束后回归纯折叠头（不额外占行） */}
+      {live && !open && (activeStep || tailSeg.trim() !== "") && (
+        <div className="cc-process-live">
+          {activeStep ? (
+            <ToolRow step={activeStep} />
+          ) : (
+            <ReasoningRow thinking={tailSeg} live={!item.answer} />
+          )}
+        </div>
+      )}
       {open && (
         <div className="cc-process-body">
           {item.steps.map((s, i) => {
@@ -445,8 +478,9 @@ export function AssistantTurn({
   const [copied, copy] = useCopy();
   const usage = turnUsageOf(item);
   const tokens = usageTotal(usage);
-  const hasProcess =
-    item.thinkingSegs.some((s) => s.trim() !== "") || item.steps.length > 0 || tokens > 0;
+  // 过程区只认「思考/步骤」：仅有 token 用量（如纯回答轮）不应渲染出
+  // 一个 disabled 的空折叠头（33px + 分隔线），用量由轮末 UsagePill 承载。
+  const hasProcess = item.thinkingSegs.some((s) => s.trim() !== "") || item.steps.length > 0;
   const deliverables = presentedOf(item);
   return (
     <div className="cc-assistant" id={id}>
@@ -503,8 +537,20 @@ export function UserBubble({
   );
 }
 
-/** 斜杠命令本地回执行（不进轮次块；error 态转红） */
-export function NoticeView({ text, tone }: { text: string; tone: "info" | "error" }) {
+/** 通知行：斜杠命令本地回执（不进轮次块；error 态转红）、
+ *  宿主注入的后台任务完成通知（`task`：加终端图标与浅底区块，
+ *  与用户触发的本地回执区分——它是 Agent 侧系统事件，不是命令反馈）。 */
+export function NoticeView({ text, tone }: { text: string; tone: NoticeItem["tone"] }) {
+  if (tone === "task") {
+    return (
+      <div className="cc-notice is-task">
+        <span className="cc-notice-icon">
+          <Icon d={ICON.terminal} />
+        </span>
+        <span className="cc-notice-body">{text}</span>
+      </div>
+    );
+  }
   return <div className={"cc-notice" + (tone === "error" ? " is-error" : "")}>{text}</div>;
 }
 

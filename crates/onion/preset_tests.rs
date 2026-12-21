@@ -54,6 +54,44 @@ fn coding_has_terminal_work_lacks_terminal_and_shell() {
 }
 
 #[test]
+fn narrow_tools_allow_list_intersects_only() {
+    let tools = vec!["read".to_string(), "grep".to_string(), "bash".to_string()];
+    let allowed = vec!["read".to_string(), "web_search".to_string()];
+    // 面外名字（web_search）不会凭空放行；只在交集内保留原有顺序。
+    assert_eq!(
+        super::narrow_tools(tools, Some(&allowed), &[]),
+        vec!["read".to_string()]
+    );
+}
+
+#[test]
+fn narrow_tools_deny_list_removes() {
+    let tools = vec!["read".to_string(), "bash".to_string(), "pwsh".to_string()];
+    let denied = vec!["bash".to_string(), "pwsh".to_string()];
+    assert_eq!(
+        super::narrow_tools(tools, None, &denied),
+        vec!["read".to_string()]
+    );
+}
+
+#[test]
+fn narrow_tools_deny_wins_over_allow() {
+    let tools = vec!["read".to_string(), "bash".to_string()];
+    let allowed = vec!["read".to_string(), "bash".to_string()];
+    let denied = vec!["bash".to_string()];
+    assert_eq!(
+        super::narrow_tools(tools, Some(&allowed), &denied),
+        vec!["read".to_string()]
+    );
+}
+
+#[test]
+fn narrow_tools_without_lists_keeps_surface() {
+    let tools = vec!["read".to_string(), "bash".to_string()];
+    assert_eq!(super::narrow_tools(tools.clone(), None, &[]), tools);
+}
+
+#[test]
 fn load_custom_parses_yaml_and_merges() {
     let path = write_yaml(
         "custom",

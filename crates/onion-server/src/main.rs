@@ -6,7 +6,12 @@
 //! - 启动 HTTP 监听，多 session 服务（每 context_id 一个 Runtime）。
 //!
 //! 用环境变量：
+//! - `ONION_SERVER_HOST` / `--host`：监听主机（默认 `127.0.0.1`）。
 //! - `ONION_SERVER_PORT` / `--port N`：监听端口（默认 9800）。
+//! - `ONION_SERVER_PUBLIC_URL` / `--public-url`：对外可达基址（反代 / 隧道场景）。
+//! - `ONION_SERVER_TRUSTED_HOSTS` / `--trusted-host`（可重复）：Host 头白名单。
+//! - `ONION_SERVER_TLS_CERT` / `--tls-cert` 与 `ONION_SERVER_TLS_KEY` / `--tls-key`：
+//!   证书链与私钥（PEM），成对提供即启用 HTTPS。
 //! - `ONION_SERVER_STDIO` / `--stdio acp|sdk`：改走 stdio JSON-RPC（不起 HTTP 监听，
 //!   供编辑器/宿主 SDK 以子进程方式接入；见 `acp` / `sdk_wire` 模块）。
 //! - `ONION_SERVER_WORKSPACE`：服务工作区（默认进程当前目录）。
@@ -18,7 +23,8 @@
 //! - `ONION_BUNDLED_APPS_DIR`：安装包内置默认 App 目录（首次启动种子安装，见
 //!   `rest::apps::seed_default_apps`）。
 //!
-//! 用法：`onion-server [--port N] [--stdio acp|sdk]`（默认 127.0.0.1:9800）。
+//! 用法：`onion-server [--host H] [--port N] [--public-url URL] [--trusted-host H]...`
+//! `[--tls-cert PEM --tls-key PEM] [--stdio acp|sdk]`（默认 127.0.0.1:9800 明文）。
 
 mod a2a;
 mod acp;
@@ -26,8 +32,12 @@ mod app_contrib;
 mod bridge;
 mod convert;
 mod jsonrpc;
+mod net_config;
+mod serve;
 mod rest;
 mod router;
+mod rpc_endpoint;
+mod rpc_ops;
 mod scheduler;
 mod sdk_wire;
 mod session;
@@ -35,7 +45,6 @@ mod title;
 mod turn_gate;
 mod webhook_github;
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -46,15 +55,16 @@ use session::SessionRegistry;
 
 #[tokio::main]
 async fn main() {
-    // ---- 端口解析：--port N 或环境变量 ONION_SERVER_PORT。----
+    // ---- 监听配置：--host/--port/--public-url/--trusted-host/--tls-cert/--tls-key，
+    //      未显式给出的字段由 ONION_SERVER_* 环境变量补缺省。----
     let args: Vec<String> = std::env::args().collect();
-    let port: u16 = args
-        .iter()
-        .position(|arg| arg == "--port")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse().ok())
-        .or_else(|| std::env::var("ONION_SERVER_PORT").ok().and_then(|v| v.parse().ok()))
-        .unwrap_or(9800);
+    let net = match net_config::NetConfig::parse_args(&args).and_then(net_config::NetConfig::with_env) {
+        Ok(net) => net,
+        Err(error) => {
+            eprintln!("[onion-server] 监听参数错误: {error}");
+            std::process::exit(2);
+        }
+    };
 
     // ---- onion Config（环境变量装配）。----
     let config = Arc::new(Config::from_env());
@@ -118,7 +128,7 @@ async fn main() {
 
     // ---- AgentCard（well-known 发现文档）。----
     let instance_id = onion::paths::instance_id();
-    let own_url = format!("http://127.0.0.1:{port}");
+    let own_url = net.public_url();
     let agent_card = Arc::new(AgentCard {
         name: "onion".to_string(),
         description: Some("Onion agent over A2A v1.0 protocol".to_string()),
@@ -153,7 +163,7 @@ async fn main() {
         eprintln!("[onion-server] 创建 App 仓库目录失败 {}: {error}", apps_dir.display());
         std::process::exit(1);
     }
-    // 首次启动种子安装：安装包内置默认 App（chatapp / file-explorer / file-viewer）。
+    // 种子安装 + 升级补装：安装包内置默认 App（列表见 scripts/stage-apps.ps1）。
     let bundled_apps = rest::apps::bundled_apps_dir();
     if let Err(error) = rest::apps::seed_default_apps(&apps_dir, bundled_apps.as_deref()) {
         eprintln!("[onion-server] 内置默认 App 种子安装失败: {error:?}");
@@ -208,22 +218,23 @@ async fn main() {
         }
     }
 
-    let app = router::build_router(state.clone());
+    let app = net_config::apply_trusted_hosts(
+        router::build_router(state.clone()),
+        &net.trusted_hosts,
+    );
     // 全局定时任务调度循环（10s tick：independent 物化 → drive_once 递送）。
     scheduler::spawn(state.registry.clone());
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(error) => {
-            eprintln!("[onion-server] 监听失败 {addr}: {error}");
-            std::process::exit(1);
-        }
-    };
-    eprintln!("[onion-server] listening on http://{addr}");
-    eprintln!("[onion-server] agent card: http://{addr}/.well-known/agent-card.json");
-    eprintln!("[onion-server] a2a endpoint: http://{addr}/a2a");
-    eprintln!("[onion-server] sse stream: http://{addr}/a2a/sse?method=message/stream");
-    eprintln!("[onion-server] rest api: http://{addr}/v1/health");
+    let public_url = net.public_url();
+    eprintln!("[onion-server] agent card: {public_url}/.well-known/agent-card.json");
+    eprintln!("[onion-server] a2a endpoint: {public_url}/a2a");
+    eprintln!("[onion-server] sse stream: {public_url}/a2a/sse?method=message/stream");
+    eprintln!("[onion-server] rest api: {public_url}/v1/health");
+    if !net.trusted_hosts.is_empty() {
+        eprintln!(
+            "[onion-server] trusted hosts: {}",
+            net.trusted_hosts.join(", ")
+        );
+    }
 
     // ---- graceful shutdown：SIGINT/SIGTERM（Windows 仅 SIGINT / ctrl-c）。----
     let shutdown = async {
@@ -231,9 +242,8 @@ async fn main() {
         eprintln!("[onion-server] shutdown signal received");
     };
 
-    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown);
-    if let Err(error) = server.await {
-        eprintln!("[onion-server] server error: {error}");
+    if let Err(error) = serve::serve(&net, app, shutdown).await {
+        eprintln!("[onion-server] {error}");
         std::process::exit(1);
     }
     eprintln!("[onion-server] bye");

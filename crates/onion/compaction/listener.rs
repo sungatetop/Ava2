@@ -2,7 +2,8 @@
 //!
 //! 三条触发通道：
 //! - `pre_step` 压力评估：投影重建后 `estimate_context >= threshold_tokens` 触发，
-//!   失败降级（仍 Enter，压缩对路由透明）；
+//!   失败降级（仍 Enter，压缩对路由透明）；失败带签名防重——投影未变（durable
+//!   日志长度相同）则跳过重试，避免每 step 白烧一次摘要 LLM 调用；
 //! - `request_error` 溢出恢复：结构化溢出分类（ContextWindowExceeded）→ 每 step 限
 //!   spec.max_overflow_retries 次事务 → 修复后显式立即重试（内核链尾对溢出分类默认
 //!   Abort，恢复决策由本 listener 显式给出）；事务失败 → Abort（上下文未修复，
@@ -80,6 +81,14 @@ struct Inner {
     /// 溢出恢复计数（(turn, step) → 已用次数）：每 step 限 spec.max_overflow_retries
     /// 次，事务失败同样消耗次数（上下文未修复，重试无意义，防无限循环）。
     overflow_retries: Mutex<Option<((u32, u32), u32)>>,
+    /// 压力压缩失败签名（失败后的 durable 日志长度；成功清 `None`）。
+    ///
+    /// 压力触发在「压力超阈但选区不足 / 摘要失败」时每个 step 都会重试同一
+    /// 注定失败的事务（2026-12-20 冒烟实证：tools schema 抬高 estimate 压力、
+    /// messages 却几乎全在 retain 区，可压区 2_473 tok < 摘要帧 2_476 tok，
+    /// 每 step 白烧一次摘要 LLM 调用）。记录失败后的日志长度，投影未变
+    /// （长度相同）则跳过重试；新 durable 事件推进长度后自然解锁。
+    pressure_failure_len: Mutex<Option<u64>>,
 }
 
 impl CompactionListener {
@@ -102,6 +111,7 @@ impl CompactionListener {
                     next_seq: AtomicU64::new(1),
                     current_step: Mutex::new(None),
                     overflow_retries: Mutex::new(None),
+                    pressure_failure_len: Mutex::new(None),
                 }),
             },
             manual_tx,
@@ -127,22 +137,9 @@ impl CompactionListener {
         // 人工信号 drain 消费（幂等：事务由本方法直接执行）。
         while lock(&self.inner.manual_rx).try_recv().is_ok() {}
 
-        let estimate = estimate_context(&self.inner.project(session));
-        println!(
-            "    \x1b[34m[compact]\x1b[0m t{turn} manual（estimate {estimate} tok）→ 空闲直接执行压缩事务"
-        );
-        match self.inner.run_compaction(session, turn, CompactionTrigger::Manual).await {
-            Ok(result) => println!(
-                "    \x1b[34m[compact]\x1b[0m 完成 {}：shadowed {} 条 / {} tok → 摘要 {} tok",
-                result.id.0,
-                result.shadowed_count,
-                result.shadowed_tokens,
-                result.summary_tokens
-            ),
-            Err(error) => {
-                println!("    \x1b[34m[compact]\x1b[0m 失败（{}）", error.label());
-            }
-        }
+        // 结果经 durable `compaction_*` 事件回显（CLI 由 EchoObserver 走 stderr，
+        // TUI / 边车由各自渲染层消费），内核库不写 stdout。
+        let _ = self.inner.run_compaction(session, turn, CompactionTrigger::Manual).await;
     }
 
     /// 空闲 `/compact` 直驱并返回事务结果（REST 命令面需要计数回执）。
@@ -321,23 +318,22 @@ impl Listener for CompactionListener {
             if manual || pressured {
                 let trigger =
                     if manual { CompactionTrigger::Manual } else { CompactionTrigger::Pressure };
-                let verdict = if manual {
-                    format!("manual（estimate {estimate} tok）")
+                // 失败防重：压力触发失败后（签名 = 失败后的日志长度），投影未变
+                // （长度相同）则跳过重试——同一状态重试同一注定失败的事务只会
+                // 白烧一次摘要 LLM 调用。manual 强制不拦；失败签名在 manual 路径
+                // 同样记录（同状态重试仍会失败）。结果经 durable `compaction_*`
+                // 事件回显，失败降级继续（压缩对路由透明），内核库不写 stdout。
+                let skip_retry =
+                    !manual && *lock(&inner.pressure_failure_len) == Some(ctx.session.len() as u64);
+                let outcome = if skip_retry {
+                    Err(CompactionError::Nothing)
                 } else {
-                    format!("pressure {estimate}/{} tok", inner.spec.threshold_tokens)
+                    inner.run_compaction(&ctx.session, input.turn, trigger).await
                 };
-                println!(
-                    "    \x1b[34m[compact]\x1b[0m t{}.s{} {verdict} → 执行压缩事务",
-                    input.turn, input.step
-                );
-                match inner.run_compaction(&ctx.session, input.turn, trigger).await {
-                    Ok(result) => println!(
-                        "    \x1b[34m[compact]\x1b[0m 完成 {}：shadowed {} 条 / {} tok → 摘要 {} tok",
-                        result.id.0, result.shadowed_count, result.shadowed_tokens,
-                        result.summary_tokens
-                    ),
-                    Err(error) => {
-                        println!("    \x1b[34m[compact]\x1b[0m 失败（{}）→ 降级继续", error.label());
+                match outcome {
+                    Ok(_) => *lock(&inner.pressure_failure_len) = None,
+                    Err(_) => {
+                        *lock(&inner.pressure_failure_len) = Some(ctx.session.len() as u64)
                     }
                 }
             }
@@ -388,26 +384,12 @@ impl Listener for CompactionListener {
             if exhausted {
                 return next(error).await;
             }
-            let head: String = error.message.chars().take(80).collect();
-            println!("    \x1b[34m[compact]\x1b[0m t{turn} 溢出恢复（{head}…）→ 执行压缩事务");
+            // 溢出恢复结果经 durable `compaction_*` 事件回显，内核库不写 stdout。
             match inner.run_compaction(&ctx.session, turn, CompactionTrigger::ContextOverflow).await
             {
                 // 修复完成 → 显式立即重试（内核链尾对溢出分类 Abort，不能委托）。
-                Ok(result) => {
-                    println!(
-                        "    \x1b[34m[compact]\x1b[0m 溢出恢复完成 {}（-{} tok）",
-                        result.id.0,
-                        result.shadowed_tokens.saturating_sub(result.summary_tokens)
-                    );
-                    RetryDecision::Retry { delay_ms: 0 }
-                }
-                Err(failed) => {
-                    println!(
-                        "    \x1b[34m[compact]\x1b[0m 溢出恢复失败（{}）→ abort",
-                        failed.label()
-                    );
-                    RetryDecision::Abort
-                }
+                Ok(_) => RetryDecision::Retry { delay_ms: 0 },
+                Err(_) => RetryDecision::Abort,
             }
         })
     }

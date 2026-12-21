@@ -699,6 +699,7 @@ impl Kernel {
             self.config.temperature,
             pending_all,
             starts_series,
+            self.config.output_schema.clone(),
         );
         // 提示词装配的工具表（规范排序）优先于投影初始表（assembly.tools 权威）。
         let mut draft = draft;
@@ -715,12 +716,12 @@ impl Kernel {
         // 溢出路径追加图片卸载（limit = threshold_tokens；offload 估算失败
         // 或 overhead 缺失时按 limit 不可得 → 仅文本裁剪）。明细非空即落
         // log-only durable 事件（投影不消费，视图重放零成本）。
-        let (view, entries) = prune_view(
+        let (view, report) = prune_view(
             &draft.messages,
             self.limit_tokens(),
             self.overhead_tokens(),
         );
-        if !entries.is_empty() {
+        if !report.is_empty() {
             let pre = draft
                 .messages
                 .iter()
@@ -728,10 +729,20 @@ impl Kernel {
                 .sum::<u64>();
             let post = view.iter().map(estimate_message).sum::<u64>();
             let saved_tokens = pre.saturating_sub(post);
-            self.session.append(SessionEvent::CompactionPruned {
-                pruned: entries.len() as u32,
-                saved_tokens,
-            });
+            // 文本裁剪与图片卸载分别落事件：前者记裁剪条数，后者记卸载张数
+            // （`image/offload` 使卸载状态跨重放可推导）。
+            if report.text_pruned > 0 {
+                self.session.append(SessionEvent::CompactionPruned {
+                    pruned: report.text_pruned,
+                    saved_tokens,
+                });
+            }
+            if report.images_offloaded > 0 {
+                self.session.append(SessionEvent::ImageOffload {
+                    offloaded: report.images_offloaded,
+                    saved_tokens,
+                });
+            }
             draft.messages = view;
         }
         let ctx = self.listener_ctx();

@@ -52,12 +52,22 @@ pub struct Config {
     /// 初始工具审批预设名（默认 `workspace-write`；运行中可
     /// 经 `/permission` 切换）。`auto` 预设附带 `HeuristicReviewer`。
     pub approval_preset: String,
+    /// 审批策略独立轴（`ask` / `never`）：None = 沿用预设自带的策略。
+    /// 非 None 时覆盖预设，使「沙箱只读 + 从不裁决」等组合可表达。
+    pub approval_policy: Option<crate::approval::ApprovalPolicy>,
+    /// 额外可写根（`--add-dir`）：与权限根、系统临时目录并列为写类遏制边界。
+    pub extra_writable_dirs: Vec<std::path::PathBuf>,
     /// todo 部署策略：是否允许多个 `in_progress`。
     /// true 适合并行执行的 agent；false 恢复单一 active 纪律（调用标记多个被拒）。
     pub allow_parallel_in_progress: bool,
-    /// web_search 搜索 provider 端点（Anthropic-compatible Messages 接口；空 = 未配置，
+    /// web_search 搜索 provider 端点（anthropic：Anthropic-compatible Messages 接口；
+    /// tavily：搜索 API base，空则用缺省端点。空 + anthropic = 未配置，
     /// 工具仍注册但执行期结构化失败，即「工具可见但 provider 不可用」）。
     pub web_search_base_url: String,
+    /// web_search provider 实现（`anthropic` 缺省 / `tavily`）。
+    pub web_search_provider: String,
+    /// web_search provider api_key（tavily 必填；anthropic 留空）。
+    pub web_search_api_key: String,
     /// web_search 搜索 provider 模型名（`/messages` 请求用；省略时回退主模型）。
     pub web_search_model: String,
     /// 单次 `web_search` 工具调用的 source 上限（缺省 8）。
@@ -103,6 +113,26 @@ pub struct Config {
     /// A2A mesh 令牌（`ONION_A2A_TOKEN`）：出站 `a2a_send` 携此令牌访问对端
     /// `/a2a`，与运维面令牌（`ONION_SERVER_TOKEN`）分属两个信任域。None = 不携带。
     pub a2a_token: Option<String>,
+    /// 是否下发 `prompt_cache_key`（稳定前缀 digest，绑定供应商前缀缓存；
+    /// 缺省开启，供应商不支持时按未知字段忽略，可经 `ONION_PROMPT_CACHE_KEY=0` 关闭）。
+    pub prompt_cache_key: bool,
+    /// 每轮开轮是否注入 `<time/>` 运行时上下文（`ONION_TIME_CONTEXT`，缺省开启）。
+    pub time_context: bool,
+    /// 工具白名单收窄（CLI `--allowed-tools`）：None = 不收窄（沿用 Agent 工具面）；
+    /// Some = 与 Agent 工具面取交集（不会凭空放行 Agent 面外的工具）。
+    pub allowed_tools: Option<Vec<String>>,
+    /// 工具黑名单（CLI `--disallowed-tools`）：从 Agent 工具面移除；
+    /// 面外名字静默忽略（与 MCP 桥接动态面兼容）。
+    pub disallowed_tools: Vec<String>,
+    /// 追加系统提示词（CLI `--append-system-prompt` / `-file`）：
+    /// 非空时作为 `deployment:append-system-prompt` 段渲染在 persona 后缀之前。
+    pub append_system_prompt: Option<String>,
+    /// 结构化输出约束（OpenAI `response_format` 对象原样透传；None = 不约束）。
+    ///
+    /// 由宿主（CLI `--output-schema`）注入，形如
+    /// `{"type":"json_schema","json_schema":{"name":...,"strict":true,"schema":{...}}}`。
+    /// 内核只做透传，不解析 schema 语义。
+    pub output_schema: Option<serde_json::Value>,
 }
 
 impl Config {
@@ -111,8 +141,8 @@ impl Config {
     pub fn from_env() -> Self {
         Self {
             model: env_or("SMOKE_LLM_MODEL", "Qwen3.8-27B"),
-            base_url: default_base_url(),
-            api_key: default_api_key(),
+            base_url: env_or("SMOKE_LLM_BASE_URL", "http://172.17.114.48/v1"),
+            api_key: env_or("SMOKE_LLM_API_KEY", "sk-iBahjjrJbfGiJW7OczC0kkX-Hytq6WirIt-leAJH9bY"),
             // 输出预留缺省 32768：旧默认 2048 在开思考模型（如 Qwen3.8-27B）上会被
             // thinking 整段烧光，正文/工具参数截断，以 Length 静默收场。
             max_tokens: env_parse("SMOKE_LLM_MAX_TOKENS", 32 * 1024),
@@ -139,10 +169,18 @@ impl Config {
             workspace_enabled: env_parse("ONION_WORKSPACE_ENABLED", true),
             workspace_max_bytes: env_parse("ONION_WORKSPACE_MAX_BYTES", 65_536),
             approval_preset: env_or("ONION_PRESET", "workspace-write"),
+            // 审批策略独立轴：缺省沿用预设（None）；`ONION_APPROVAL_POLICY` 可覆盖。
+            approval_policy: std::env::var("ONION_APPROVAL_POLICY")
+                .ok()
+                .and_then(|raw| crate::approval::ApprovalPolicy::parse(raw.trim())),
+            // 额外可写根：缺省空（仅权限根 + 系统临时目录），CLI / API 可追加。
+            extra_writable_dirs: Vec::new(),
             allow_parallel_in_progress: env_parse("ONION_ALLOW_PARALLEL_IN_PROGRESS", false),
             // web 工具：搜索 provider 缺省未配置（空端点 → 执行期结构化失败，
             // 工具可见但 provider 不可用）；fetch 无需密钥开箱即用。
             web_search_base_url: env_or("ONION_WEB_SEARCH_BASE_URL", ""),
+            web_search_provider: env_or("ONION_WEB_SEARCH_PROVIDER", "anthropic"),
+            web_search_api_key: env_or("ONION_WEB_SEARCH_API_KEY", ""),
             web_search_model: env_or("ONION_WEB_SEARCH_MODEL", ""),
             web_search_max_results: env_parse("ONION_WEB_SEARCH_MAX_RESULTS", 8),
             web_search_max_queries: env_parse("ONION_WEB_SEARCH_MAX_QUERIES", 4),
@@ -188,36 +226,21 @@ impl Config {
                 .ok()
                 .map(|raw| raw.trim().to_string())
                 .filter(|value| !value.is_empty()),
+            prompt_cache_key: env_parse("ONION_PROMPT_CACHE_KEY", true),
+            time_context: env_parse("ONION_TIME_CONTEXT", true),
+            // 工具白名单 / 黑名单：缺省不收窄（沿用 Agent 工具面），由宿主显式注入。
+            allowed_tools: None,
+            disallowed_tools: Vec::new(),
+            // 追加系统提示词：缺省无（仅 CLI `--append-system-prompt` 注入）。
+            append_system_prompt: None,
+            // 结构化输出：缺省不约束，由宿主显式注入。
+            output_schema: None,
         }
     }
 }
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
-}
-
-/// 本地默认值文件（`<ONION_HOME>/local-defaults.json`，不入库）：
-/// `{"baseUrl":"...","apiKey":"..."}`。缺失或字段为空时返回 None。
-fn local_default(key: &str) -> Option<String> {
-    let path = crate::paths::data_home().join("local-defaults.json");
-    let raw = std::fs::read_to_string(path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    value
-        .get(key)
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string)
-}
-
-/// 缺省模型基址：`SMOKE_LLM_BASE_URL` > 本地默认值文件 > 空（未配置）。
-pub(crate) fn default_base_url() -> String {
-    env_or("SMOKE_LLM_BASE_URL", &local_default("baseUrl").unwrap_or_default())
-}
-
-/// 缺省模型密钥：`SMOKE_LLM_API_KEY` > 本地默认值文件 > 空（未配置）。
-pub(crate) fn default_api_key() -> String {
-    env_or("SMOKE_LLM_API_KEY", &local_default("apiKey").unwrap_or_default())
 }
 
 /// 环境变量解析为可解析类型（解析失败回退默认值）。

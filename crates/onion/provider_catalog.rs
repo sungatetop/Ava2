@@ -117,8 +117,8 @@ impl ProviderCatalog {
             providers: vec![ProviderEntry {
                 id: "local".to_string(),
                 name: "local".to_string(),
-                base_url: crate::config::default_base_url(),
-                api_key: crate::config::default_api_key(),
+                base_url: "http://172.17.114.48/v1".to_string(),
+                api_key: "sk-iBahjjrJbfGiJW7OczC0kkX-Hytq6WirIt-leAJH9bY".to_string(),
                 models: vec![
                     ModelEntry {
                         id: "Qwen3.8-27B".to_string(),

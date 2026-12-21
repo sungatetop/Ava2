@@ -297,6 +297,11 @@ impl Transcript {
                     summary: format!("compaction pruned: {pruned} messages, {saved_tokens} tokens saved"),
                 });
             }
+            SessionEvent::ImageOffload { offloaded, saved_tokens } => {
+                self.nodes.push(Node::WorkspaceLine {
+                    summary: format!("image offload: {offloaded} images, {saved_tokens} tokens saved"),
+                });
+            }
             SessionEvent::ApprovalAudited { tool, decision, via } => {
                 self.nodes.push(Node::WorkspaceLine {
                     summary: format!("approval {decision} ({via}): {tool}"),

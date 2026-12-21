@@ -38,6 +38,11 @@ impl ApiError {
         self.code
     }
 
+    /// 拆解为 `(status, code, message)`：供 RPC 面把 HTTP 语义映射为协议错误码。
+    pub(crate) fn into_parts(self) -> (StatusCode, &'static str, String) {
+        (self.status, self.code, self.message)
+    }
+
     /// 401：缺失 / 错误的访问令牌。
     pub(crate) fn unauthorized() -> Self {
         Self::new(

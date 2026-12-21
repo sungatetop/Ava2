@@ -346,14 +346,17 @@ fn prune_view_combines_text_and_image_entries() {
         tool_message(vec![ContentBlock::Image { image_url: big_url }]),
     ];
     let limit = IMAGE_TOKEN_ESTIMATE + 1; // 低限逼出 offload（2049 < 单图 2048 + 开销）
-    let (view, entries) = prune_view(&messages, limit, 0);
+    let (view, report) = prune_view(&messages, limit, 0);
     assert_eq!(view.len(), 2);
-    assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].index, 0);
-    assert_eq!(entries[1].index, 1);
+    assert_eq!(report.entries.len(), 2);
+    assert_eq!(report.entries[0].index, 0);
+    assert_eq!(report.entries[1].index, 1);
+    // 两类变换分开计数（落不同 durable 事件）。
+    assert_eq!(report.text_pruned, 1);
+    assert_eq!(report.images_offloaded, 1);
     // 文本条目 price 已被图片卸载后的最终形态覆盖（消息 0 无图片，price 保持裁剪后形态）。
-    assert_eq!(entries[0].price, estimate_message(&view[0]));
-    assert_eq!(entries[1].price, estimate_message(&view[1]));
+    assert_eq!(report.entries[0].price, estimate_message(&view[0]));
+    assert_eq!(report.entries[1].price, estimate_message(&view[1]));
     let parts = text_parts(&view[1]);
     assert_eq!(parts[0].0, IMAGE_OFFLOAD_PLACEHOLDER);
 }
@@ -361,8 +364,10 @@ fn prune_view_combines_text_and_image_entries() {
 #[test]
 fn prune_view_noop_when_under_limit() {
     let messages = vec![tool_message(vec![text_block(100)])];
-    let (view, entries) = prune_view(&messages, 100_000, 0);
-    assert!(entries.is_empty());
+    let (view, report) = prune_view(&messages, 100_000, 0);
+    assert!(report.is_empty());
+    assert_eq!(report.text_pruned, 0);
+    assert_eq!(report.images_offloaded, 0);
     assert_eq!(view, messages);
 }
 

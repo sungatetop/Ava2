@@ -112,15 +112,16 @@ impl TurnDriver {
             }
             // goal 自动续轮：目标 active + armed + 无排队人类消息。
             if self.goal_driver.should_continue() {
-                if let Some(message) = self.goal_driver.continuation_input() {
+                if let Some(continuation) = self.goal_driver.continuation_input() {
                     self.feedback(format!("（goal 自动续轮，开新一轮 t{}）", turn + 1));
                     self.goal_driver.service_enter();
-                    // followup 前 CAS 预留 round；失败说明目标已被并发变更。
-                    if self.goal_driver.record_round().is_err() {
+                    // followup 前 CAS 预留 round（attempt 身份 = 烘焙进消息的轮号）；
+                    // 失败说明目标已被并发变更。
+                    if self.goal_driver.record_round(continuation.round).is_err() {
                         self.goal_driver.service_exit();
                         break;
                     }
-                    if self.runtime.inbox().followup(message).is_err() {
+                    if self.runtime.inbox().followup(continuation.message).is_err() {
                         self.goal_driver.service_exit();
                         break;
                     }

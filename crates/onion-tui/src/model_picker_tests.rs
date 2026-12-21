@@ -1,4 +1,4 @@
-﻿//! model_picker 模块单元测试（经 `#[path]` 挂载为兄弟测试模块）。
+//! model_picker 模块单元测试（经 `#[path]` 挂载为兄弟测试模块）。
 
 use super::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -10,8 +10,8 @@ fn entry(label: &str, model: &str, desc: &str) -> ModelEntry {
 #[test]
 fn closed_by_default_and_open_targets_current_model() {
     let mut picker = ModelPicker::new(vec![
-        entry("local/Qwen3.8-27B", "Qwen3.8-27B", "http://localhost:8080/v1"),
-        entry("local/DeepSeek-V4-Flash-0731", "DeepSeek-V4-Flash-0731", "http://localhost:8080/v1"),
+        entry("local/Qwen3.8-27B", "Qwen3.8-27B", "http://172.17.114.48/v1"),
+        entry("local/DeepSeek-V4-Flash-0731", "DeepSeek-V4-Flash-0731", "http://172.17.114.48/v1"),
     ]);
     assert_eq!(picker.state(), &PickerState::Closed);
     picker.open("DeepSeek-V4-Flash-0731");
@@ -24,8 +24,8 @@ fn closed_by_default_and_open_targets_current_model() {
 #[test]
 fn filter_matches_label_model_and_description_case_insensitive() {
     let mut picker = ModelPicker::new(vec![
-        entry("local/Qwen3.8-27B", "Qwen3.8-27B", "http://localhost:8080/v1"),
-        entry("local/DeepSeek-V4-Flash-0731", "DeepSeek-V4-Flash-0731", "http://localhost:8080/v1"),
+        entry("local/Qwen3.8-27B", "Qwen3.8-27B", "http://172.17.114.48/v1"),
+        entry("local/DeepSeek-V4-Flash-0731", "DeepSeek-V4-Flash-0731", "http://172.17.114.48/v1"),
     ]);
     picker.open("Qwen3.8-27B");
     // 键入 "deep" 命中模型名（大小写不敏感）。

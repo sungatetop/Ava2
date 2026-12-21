@@ -41,7 +41,7 @@ fn should_continue_ignores_budget_so_driver_can_block() {
     service.create("g", 1).unwrap();
     assert!(service.should_continue());
     // 推进到预算耗尽：仍返回 true（drivable 不含预算判据），由 driver 落 round-limit block。
-    service.record_round_entered().unwrap();
+    service.record_round_entered(1).unwrap();
     assert!(service.should_continue());
 }
 
@@ -52,7 +52,7 @@ fn record_round_entered_advances_and_persists() {
     service.wire_session(session.clone());
     service.create("g", 5).unwrap();
     let before = session.snapshot().len();
-    service.record_round_entered().unwrap();
+    service.record_round_entered(1).unwrap();
     assert_eq!(service.view().unwrap().rounds_started, 1);
     assert_eq!(session.snapshot().len(), before + 1);
     // 快照未变（round 不改变相位/objective）
@@ -64,9 +64,33 @@ fn record_round_entered_advances_and_persists() {
     ));
 }
 
+/// attempt 身份栅栏：`record_round_entered` 只接受「烘焙进消息的轮号」，
+/// 旧 checkpoint 携带的过期轮号必须被拒绝（防旧消息注入新 round）。
 #[test]
-fn cold_recovery_is_disarmed() {
+fn record_round_entered_rejects_stale_attempt_round() {
     let service = GoalService::new();
+    wire(&service);
+    service.create("g", 5).unwrap();
+    // 正常推进第 1 轮。
+    service.record_round_entered(1).unwrap();
+    assert_eq!(service.view().unwrap().rounds_started, 1);
+    // 旧 checkpoint 携带 round=1 再次提交 → 拒绝（rounds_started 已是 1，
+    // 下一轮应为 2）。
+    let stale = service.record_round_entered(1);
+    assert!(
+        matches!(stale, Err(crate::goal::types::GoalError::RoundNotAdmitted { round: 1 })),
+        "stale attempt round must be rejected, got {stale:?}"
+    );
+    assert_eq!(service.view().unwrap().rounds_started, 1, "rejected attempt must not advance");
+    // 跳号（round=3）同样拒绝。
+    assert!(service.record_round_entered(3).is_err());
+    // 正确轮号 2 通过。
+    service.record_round_entered(2).unwrap();
+    assert_eq!(service.view().unwrap().rounds_started, 2);
+}
+
+#[test]
+fn cold_recovery_is_disarmed() {    let service = GoalService::new();
     let session = Arc::new(SessionLog::in_memory());
     service.wire_session(session.clone());
     service.create("g", 5).unwrap();
@@ -95,7 +119,7 @@ fn authority_direct_human_when_latest_user_is_plain() {
     service.wire_session(session.clone());
     service.create("g", 5).unwrap();
     // 普通 user 消息（无 source）→ DirectHuman，即使曾在 goal 续轮
-    service.record_round_entered().unwrap();
+    service.record_round_entered(1).unwrap();
     let msg = crate::types::AgentMessage::user("普通人类输入");
     session.append(crate::session::SessionEvent::UserMessage {
         turn: 1,
@@ -111,7 +135,7 @@ fn authority_goal_round_when_latest_user_is_goal_source() {
     let session = Arc::new(SessionLog::in_memory());
     service.wire_session(session.clone());
     let snapshot = service.create("g", 5).unwrap();
-    service.record_round_entered().unwrap();
+    service.record_round_entered(1).unwrap();
     // 模拟 goal 续轮已进入历史：最近一条 UserMessage 带 GoalRound source（匹配 goal_id）
     let msg = crate::types::AgentMessage {
         role: crate::types::Role::User,

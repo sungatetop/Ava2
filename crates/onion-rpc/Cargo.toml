@@ -1,0 +1,22 @@
+[package]
+name = "onion-rpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "onion 统一 RPC 协议层：JSON-RPC 2.0 信封 + 方法表 + 分派抽象 + 传输抽象（stdio / HTTP / WS / SSE）。"
+
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+onion = { path = "../onion" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+futures-util = { workspace = true }
+tokio = { workspace = true, features = ["sync", "io-util", "io-std", "time", "rt", "macros"] }
+tokio-util = { workspace = true }

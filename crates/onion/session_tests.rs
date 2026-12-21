@@ -451,3 +451,101 @@ fn fresh_session_ids_do_not_collide_within_same_millisecond() {
     assert_ne!(first, second, "同毫秒连续生成必须不同");
     assert!(first.starts_with("onion-"));
 }
+
+#[test]
+fn dangling_tool_call_is_repaired_with_synthetic_abort_on_replay() {
+    let dir = temp_sessions_dir("dangling");
+    let call = crate::types::ToolCall {
+        id: "call-1".to_string(),
+        name: "run_command".to_string(),
+        input: serde_json::json!({ "command": "ls" }),
+    };
+    let turn_start = serde_json::to_value(SessionEvent::TurnStart { turn: 1 }).expect("序列化 TurnStart");
+    let tool_call = serde_json::to_value(SessionEvent::ToolCall { turn: 1, step: 1, call }).expect("序列化 ToolCall");
+    write_session(&dir, "d1", vec![turn_start, user_message("跑一下"), tool_call]);
+
+    // 首次恢复：悬挂 tool_call 被合成 aborted tool_result，未闭合轮次被合成
+    // step_end + turn_end(cancelled)（durable + 内存投影）。
+    let log = SessionLog::open_with_replay(&dir, "d1").expect("打开会话");
+    let events = log.snapshot();
+    assert_eq!(events.len(), 6, "4 原始 + 合成 ToolResult/StepEnd/TurnEnd");
+    assert!(matches!(&events[3], SessionEvent::ToolResult { turn: 1, step: 1, result }
+        if result.is_error && result.text_content().contains("aborted")),
+        "第 4 条应为合成的 aborted ToolResult：{events:?}");
+    assert_eq!(events[4], SessionEvent::StepEnd { turn: 1, step: 1 }, "轮次 step 须闭合");
+    assert_eq!(
+        events[5],
+        SessionEvent::TurnEnd { turn: 1, reason: "cancelled".to_string() },
+        "轮次须以 cancelled 收尾"
+    );
+    // 合成结果已落盘（durable）。
+    let path = session_log_file(&dir.join(crate::paths::encode_session_id("d1")));
+    let after = std::fs::read_to_string(&path).expect("读日志");
+    assert_eq!(after.lines().count(), 6, "落盘行数 = 4 原始 + 3 合成");
+    log.close();
+    drop(log);
+
+    // 重开幂等：轮次已闭合，不再合成。
+    let replayed = SessionLog::open_with_replay(&dir, "d1").expect("重开回放");
+    assert_eq!(replayed.snapshot().len(), 6, "重开不得重复合成");
+    replayed.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_turn_without_step_activity_gets_turn_end_only() {
+    let dir = temp_sessions_dir("open_turn");
+    // turn_start 后进程即被杀：无任何 step 活动，只合成 turn_end。
+    let turn_start = serde_json::to_value(SessionEvent::TurnStart { turn: 2 }).expect("序列化 TurnStart");
+    write_session(&dir, "o1", vec![turn_start, user_message("仅提问")]);
+    // user_message 属于 turn 1（辅助默认），不影响未闭合的 turn 2。
+    let log = SessionLog::open_with_replay(&dir, "o1").expect("打开会话");
+    let events = log.snapshot();
+    assert_eq!(
+        events.last(),
+        Some(&SessionEvent::TurnEnd { turn: 2, reason: "cancelled".to_string() }),
+        "无 step 活动的未闭合轮次只补 turn_end：{events:?}"
+    );
+    assert!(
+        events.iter().all(|e| !matches!(e, SessionEvent::StepEnd { .. })),
+        "不得合成多余 step_end：{events:?}"
+    );
+    log.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn closed_turns_are_not_repaired() {
+    let dir = temp_sessions_dir("closed_turn");
+    let turn_start = serde_json::to_value(SessionEvent::TurnStart { turn: 1 }).expect("序列化 TurnStart");
+    let turn_end =
+        serde_json::to_value(SessionEvent::TurnEnd { turn: 1, reason: "completed".to_string() }).expect("序列化 TurnEnd");
+    write_session(&dir, "t1", vec![turn_start, user_message("问"), turn_end]);
+    let log = SessionLog::open_with_replay(&dir, "t1").expect("打开会话");
+    assert_eq!(log.snapshot().len(), 3, "已闭合轮次不合成");
+    log.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn closed_tool_call_is_not_repaired() {
+    let dir = temp_sessions_dir("closed_call");
+    let call = crate::types::ToolCall {
+        id: "call-1".to_string(),
+        name: "run_command".to_string(),
+        input: serde_json::json!({ "command": "ls" }),
+    };
+    let tool_call = serde_json::to_value(SessionEvent::ToolCall { turn: 1, step: 1, call: call.clone() }).expect("序列化 ToolCall");
+    let tool_result = serde_json::to_value(SessionEvent::ToolResult {
+        turn: 1,
+        step: 1,
+        result: crate::types::ToolResult::text(&call, "ok"),
+    })
+    .expect("序列化 ToolResult");
+    write_session(&dir, "c1", vec![user_message("跑一下"), tool_call, tool_result]);
+
+    let log = SessionLog::open_with_replay(&dir, "c1").expect("打开会话");
+    assert_eq!(log.snapshot().len(), 3, "已闭合的调用不合成");
+    log.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}

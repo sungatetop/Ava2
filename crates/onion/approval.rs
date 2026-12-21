@@ -61,15 +61,42 @@ pub enum ApprovalPolicy {
     Never,
 }
 
-/// 审批回执：`allowed-once` / `allowed-for-session` 是放行结果；
-/// `rejected` / 通道关闭 / 答复丢失一律按拒绝处理（fail-closed）。
+impl ApprovalPolicy {
+    /// 闭集全量（顺序固定）。
+    pub const ALL: [ApprovalPolicy; 2] = [ApprovalPolicy::Ask, ApprovalPolicy::Never];
+
+    /// 词汇表字面值（CLI / API 均用小写）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalPolicy::Ask => "ask",
+            ApprovalPolicy::Never => "never",
+        }
+    }
+
+    /// 解析策略字面值；未知取值返回 `None`（入口侧据此报错，不做静默回退）。
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|policy| policy.as_str() == text)
+    }
+}
+
+/// 审批回执闭集：`allowed-once` / `allowed-for-session` 是放行结果；
+/// `rejected` 是裁决者明确拒绝；`cancelled` 是请求被撤回（会话中断 / 关闭时
+/// 由服务端批量置位）；`unavailable` 是无可用审批通道。后三者一律 fail-closed。
+///
+/// 与 [`ApprovalOutcome`] 的差别：`ApprovalDecision` 是**通道上传输的回执**，
+/// `ApprovalOutcome` 是**审计落盘用的结局**（本会话授权收敛为一次性放行）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
     /// 仅本次放行。
     AllowedOnce,
     /// 本会话内同键调用持续放行（键见 [`session_grant`]；不落盘，随会话销毁）。
     AllowedForSession,
+    /// 裁决者明确拒绝。
     Rejected,
+    /// 请求被撤回：会话中断 / 会话关闭时服务端批量回填此值。
+    Cancelled,
+    /// 无可用审批通道（无裁决者且无人可问），fail-closed。
+    Unavailable,
 }
 
 impl ApprovalDecision {
@@ -85,6 +112,8 @@ impl ApprovalDecision {
                 ApprovalOutcome::AllowedOnce
             }
             ApprovalDecision::Rejected => ApprovalOutcome::Rejected,
+            ApprovalDecision::Cancelled => ApprovalOutcome::Cancelled,
+            ApprovalDecision::Unavailable => ApprovalOutcome::Unavailable,
         }
     }
 }
@@ -219,6 +248,17 @@ pub struct PresetSpec {
 }
 
 impl PresetSpec {
+    /// `read-only` 预设：仅只读工具可用；写入类调用一律升级，
+    /// 无人裁决时 fail-closed 拒绝（对齐 dsh 的同名预设）。
+    pub fn read_only() -> Self {
+        Self {
+            name: "read-only".to_string(),
+            sandbox: SandboxLevel::ReadOnly,
+            approval: ApprovalPolicy::Ask,
+            restriction: ToolRestriction::default(),
+        }
+    }
+
     /// 默认预设 `workspace-write`：工作区写入免审批，升级操作交人工复决。
     pub fn workspace_write() -> Self {
         Self {
@@ -332,6 +372,7 @@ impl ApprovalReviewer for LlmReviewer {
                 tools: vec![],
                 max_tokens: 512,
                 temperature: Some(0.0),
+                response_format: None,
                 starts_request_series: false,
             };
             // 总超时兜底（建连 + 流落定）；取消语义由会话退出时 drop 本 future 承担。
@@ -389,6 +430,7 @@ impl ApprovalConfig {
     /// 预设的工具限制），其余预设无 reviewer（升级操作走人工复决或直接拒绝）。
     pub fn for_preset(name: &str) -> Self {
         let preset = match name {
+            "read-only" => PresetSpec::read_only(),
             "danger-full-access" => PresetSpec::danger_full_access(),
             "auto" => PresetSpec::auto(),
             "custom" => PresetSpec::workspace_write(), // 默认组合；custom 组合参数由装配侧覆盖
@@ -402,9 +444,24 @@ impl ApprovalConfig {
         Self { preset, reviewer }
     }
 
-    /// 可切换的预设名集合（CLI 提示用）。
-    pub const PRESET_NAMES: [&'static str; 4] =
-        ["workspace-write", "auto", "danger-full-access", "custom"];
+    /// 预设名是否合法（入口侧校验，避免拼错时静默回退到更宽的权限）。
+    pub fn is_known(name: &str) -> bool {
+        Self::PRESET_NAMES.contains(&name)
+    }
+
+    /// 应用审批策略独立轴（`--approval-policy ask|never`）：覆盖预设自带的
+    /// 审批策略，使「沙箱只读 + 从不裁决」这类组合可表达（对齐 dsh 的两轴模型）。
+    /// 沙箱级别与工具限制不受影响。
+    pub fn with_policy(mut self, policy: Option<ApprovalPolicy>) -> Self {
+        if let Some(policy) = policy {
+            self.preset.approval = policy;
+        }
+        self
+    }
+
+    /// 可切换的预设名集合（CLI 提示与入口校验用）。
+    pub const PRESET_NAMES: [&'static str; 5] =
+        ["read-only", "workspace-write", "auto", "danger-full-access", "custom"];
 }
 
 /// 委派来源标记（审批审计的 `source` 字段取 `delegation`）。

@@ -8,6 +8,8 @@
 # Notes:
 #   - Data root is pinned to <repo>\.onion-test, isolated from production ~/.onion.
 #   - Builds onion-server sidecar and copies it into src-tauri/resources so tauri dev can spawn it.
+#   - Stages default apps (incl. static app-devkit) into src-tauri/resources/apps via
+#     scripts/stage-apps.ps1, so the dev shell seeds them into <ONION_HOME>/apps.
 #   - Launches ava2 via npm run tauri dev; sidecar is spawned by the Tauri shell (src-tauri/src/sidecar.rs).
 
 param(
@@ -22,7 +24,7 @@ $Root    = $PSScriptRoot                            # ava2/
 $WsRoot  = $Root
 $TauriRes = Join-Path $Root "src-tauri\resources"
 
-# Dev data root（仓库内 .onion-test，已 gitignore；与生产 ~/.onion 隔离）
+# Dev data root
 $DataHome = Join-Path $Root ".onion-test"
 
 function Write-Step([string]$msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan }
@@ -55,6 +57,10 @@ foreach ($exe in @("onion-server.exe", "onion-sandbox.exe")) {
     Copy-Item $src (Join-Path $TauriRes $exe) -Force
     Write-Host "copied $exe -> $TauriRes"
 }
+
+# 默认 App 暂存（发布与 dev 共用 scripts/stage-apps.ps1）：构建型缺 dist 时补建，
+# 静态 App（app-devkit 等）直接复制源码目录；dev 壳据此把内置 App 种子进 .onion-test。
+& (Join-Path $PSScriptRoot "scripts\stage-apps.ps1")
 
 # ---- 2. Dev environment variables ----
 Write-Step "2/3 dev env vars"

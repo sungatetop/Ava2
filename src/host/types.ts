@@ -389,6 +389,33 @@ export interface PlanInfo {
   pending: boolean | null;
 }
 
+/** 斜杠命令目录条目（`meta.commands`；权威定义在 `onion::command`）。 */
+export interface CommandSpecInfo {
+  /** 规范命令名（不带前导 `/`） */
+  name: string;
+  /** 中文别名（解析时归一为 name） */
+  aliases: string[];
+  /** 展示用法（含前导 `/`） */
+  usage: string;
+  /** 一句话描述 */
+  summary: string;
+  /** 执行归属：host = 边车执行；ui = 前端实现 */
+  scope: "host" | "ui";
+}
+
+/** 服务元信息（`meta` / `GET /v1/meta`）。 */
+export interface MetaInfo {
+  protocol: string;
+  version: string;
+  workspace: string;
+  sessionsDir: string;
+  interactiveDefault: boolean;
+  features: string[];
+  instanceId: string;
+  /** 斜杠命令目录（服务端单一权威表下发；前端菜单与帮助由此生成） */
+  commands: CommandSpecInfo[];
+}
+
 /** 斜杠命令执行结果（POST /v1/sessions/{id}/commands 的返回体）。 */
 export interface CommandResultInfo {
   commandId: string;
@@ -655,22 +682,24 @@ export interface MessageAttachment {
 }
 
 /** L4 Agent 通道（onion 版）：host 平台服务，App 不直连 WS。
- *  事件流透传 onion `SessionNotice`（投影层位置见 design 文档 Q1，未定前原样下发）。 */
+ *  业务调用一律走 `/rpc`（JSON-RPC 2.0，方法名见 `src/api/rpc-methods.ts`）；
+ *  仅 `netFetch`（受控外联代理，语义是转发 HTTP 而非方法调用）保留 REST。 */
 export interface AgentChannel {
   /** 订阅某会话的事件流（snapshot/durable/live/approval_requested/turn_report/session_closed…） */
   onSessionEvent(sessionId: string, fn: (e: AgentEventFrame) => void): Disposable;
   listSessions(): Promise<SessionListItem[]>;
-  /** 枚举目录的子目录（GET /v1/fs/dirs；path 缺省为用户主目录）。
+  /** 枚举目录的子目录（RPC `fs/dirs`；path 缺省为用户主目录）。
    *  `opts.files` 为真时同时返回当前目录的常规文件（文件浏览器语义）。 */
   listDirs(path?: string, opts?: { files?: boolean }): Promise<DirListing>;
   getSession(id: string): Promise<SessionInfo>;
   createSession(cwd?: string, agentId?: string): Promise<SessionInfo>;
   deleteSession(id: string): Promise<void>;
   getMessages(id: string): Promise<AgentEventFrame[]>;
-  /** 读取工作区文件用于预览（GET /v1/workspace/file；相对路径按会话权限根解析，
-   *  根内绝对路径亦可）。图片返回 data URL，其余按文本返回。 */
+  /** 读取工作区文件用于预览（RPC `fs/read`；相对路径按会话权限根解析，
+   *  根内绝对路径亦可）。文本走 `encoding: "utf8"` 直出；图片 / Office 二进制
+   *  走 `base64` 由宿主解码（超 2 MiB 返回业务错误）。 */
   readWorkspaceFile(path: string, sessionId?: string): Promise<WorkspaceFile>;
-  /** 发送消息（POST /v1/sessions/{id}/messages，parts[text, file...]，wait=false 异步）。
+  /** 发送消息（`session/prompt`，parts[text, file...]，wait=false 异步）。
    *  `attachments` 为空时等价于纯文本，`text` 为空但带附件时只提交附件 parts。 */
   send(
     id: string,
@@ -678,52 +707,54 @@ export interface AgentChannel {
     attachments?: MessageAttachment[],
   ): Promise<{ sessionId: string; taskId: string; completed: boolean }>;
   listModels(): Promise<{ defaultModel: string; providers: ProviderInfo[] }>;
-  /** 模型管理：新增（或替换同 id）模型（POST /v1/models）；供应商不存在时须带
+  /** 模型管理：新增（或替换同 id）模型（`models/add`）；供应商不存在时须带
    *  baseUrl + apiKey（顺带创建供应商）。 */
   addModel(input: AddModelInput): Promise<{ provider: string; id: string }>;
-  /** 模型管理：移除模型（DELETE /v1/models/{provider}/{model}）；默认模型须先切换。 */
+  /** 模型管理：移除模型（`models/remove`）；默认模型须先切换。 */
   removeModel(provider: string, model: string): Promise<void>;
   /** 模型管理：设默认模型（PUT /v1/models/default；仅影响之后装配的新会话）。 */
   setDefaultModel(model: string): Promise<{ defaultModel: string }>;
-  /** 模型管理：新增（或替换同 id）供应商（POST /v1/providers）。 */
+  /** 模型管理：新增（或替换同 id）供应商（`providers/add`）。 */
   addProvider(input: AddProviderInput): Promise<{ id: string }>;
-  /** 技能目录（GET /v1/skills；含禁用技能，enabled 仅标记状态）。 */
+  /** 技能目录（`capabilities/skills`；含禁用技能，enabled 仅标记状态）。 */
   listSkills(sessionId?: string): Promise<SkillInfo[]>;
-  /** 技能启停：读取工作区 `<projectRoot>/.onion/skills-manager.json`（GET /v1/skills-manager）。 */
+  /** 技能启停：读取工作区 `<projectRoot>/.onion/skills-manager.json`（`skills/manager/get`）。 */
   getSkillManager(sessionId?: string): Promise<SkillManagerInfo>;
-  /** 技能启停：全量替换禁用名单（PUT /v1/skills-manager；非法名 400）。 */
+  /** 技能启停：全量替换禁用名单（`skills/manager/set`；非法名 INVALID_PARAMS）。 */
   putSkillManager(disabled: string[], sessionId?: string): Promise<SkillManagerInfo>;
-  /** 技能广场：安装到会话工作区 `<projectRoot>/.onion/skills/<slug>/`（POST /v1/skill-hub/install；
-   *  已存在 409；企业源 / 未知 slug 404）。 */
+  /** 技能广场：安装到会话工作区 `<projectRoot>/.onion/skills/<slug>/`（`skills/hub/install`；
+   *  已存在 CONFLICT；企业源 / 未知 slug BUSINESS_ERROR）。 */
   installSkillHub(slug: string, sessionId: string): Promise<SkillHubInstallResult>;
-  /** 模型管理：移除供应商（DELETE /v1/providers/{id}）；组内有模型时 409。 */
+  /** 模型管理：移除供应商（`providers/remove`）；组内有模型时 CONFLICT。 */
   removeProvider(id: string): Promise<void>;
-  /** 模型管理：连接测试（POST /v1/models/test）。provider+model 从目录解析
+  /** 模型管理：连接测试（`models/test`）。provider+model 从目录解析
    *  （密钥不出边车）；或直接传 baseUrl+apiKey+model（表单未保存前测试）。 */
   testModel(input: TestModelInput): Promise<TestModelResult>;
-  /** 定时任务：列表（GET /v1/tasks；全局聚合，按下次触发升序）。 */
+  /** 定时任务：列表（`schedules/list`；全局聚合，按下次触发升序）。 */
   listTasks(): Promise<{ tasks: TaskInfo[] }>;
-  /** 定时任务：创建（POST /v1/tasks）。sessionMode 缺省 single；
+  /** 定时任务：创建（`schedules/create`）。sessionMode 缺省 single；
    *  independent 模式调度器到期新建会话投递。 */
   createTask(input: CreateTaskInput): Promise<TaskInfo>;
-  /** 定时任务：启停（PATCH /v1/tasks/{id}）。 */
+  /** 定时任务：启停（`schedules/update`）。 */
   toggleTask(id: string, enabled: boolean): Promise<TaskInfo>;
-  /** 定时任务：编辑标题 / 指令 / 频率（PATCH /v1/tasks/{id}；频率缺省保持原计划）。 */
+  /** 定时任务：编辑标题 / 指令 / 频率（`schedules/update`；频率缺省保持原计划）。 */
   updateTask(id: string, input: UpdateTaskInput): Promise<TaskInfo>;
-  /** 定时任务：删除（DELETE /v1/tasks/{id}）。 */
+  /** 定时任务：删除（`schedules/delete`）。 */
   deleteTask(id: string): Promise<void>;
-  /** 定时任务：立即执行（POST /v1/tasks/{id}/run；语义等同到期递送）。 */
+  /** 定时任务：立即执行（`schedules/run`；语义等同到期递送）。 */
   runTask(id: string): Promise<{ id: string; messageId: string }>;
-  /** 运行期切换会话模型目标（PUT /v1/sessions/{id}/model，下一请求生效） */
+  /** 运行期切换会话模型目标（`session/model/set`，下一请求生效） */
   setSessionModel(id: string, model: string): Promise<SessionInfo>;
-  /** 运行期切换会话审批预设（PUT /v1/sessions/{id}/approval） */
-  setApprovalPreset(id: string, preset: "workspace-write" | "auto" | "danger-full-access"): Promise<SessionInfo>;
+  /** 运行期切换会话审批预设（`session/approval/set`） */
+  setApprovalPreset(id: string, preset: "read-only" | "workspace-write" | "auto" | "danger-full-access"): Promise<SessionInfo>;
   listAgents(): Promise<AgentInfo[]>;
   interrupt(id: string): Promise<void>;
   compact(id: string): Promise<void>;
-  /** 执行一条斜杠命令（POST /v1/sessions/{id}/commands）：宿主落 durable
+  /** 执行一条斜杠命令（`session/commands/run`）：宿主落 durable
    *  `command_run` / `command_done`，前端只消费事件流。 */
   runCommand(id: string, name: string, args?: string): Promise<CommandResultInfo>;
+  /** 服务元信息（`meta`）：含斜杠命令目录，前端菜单/帮助的唯一来源。 */
+  meta(): Promise<MetaInfo>;
   getPending(id: string): Promise<PendingItem[]>;
   replyApproval(
     id: string,
@@ -732,17 +763,17 @@ export interface AgentChannel {
   ): Promise<void>;
   replyPlanReview(id: string, requestId: string, verdict: "approve" | "keep_planning" | "dismissed"): Promise<void>;
   answerQuestion(id: string, requestId: string, answers: AnswerInput[]): Promise<void>;
-  /** 待办清单（GET /v1/sessions/{id}/todos；快照回放取末次 todo_write）。 */
+  /** 待办清单（`session/todos`；快照回放取末次 todo_write）。 */
   getTodos(id: string): Promise<TodoItem[]>;
-  /** goal 读取（GET /v1/sessions/{id}/goal；未设置时 null）。 */
+  /** goal 读取（`session/goal/get`；未设置时 null）。 */
   getGoal(id: string): Promise<GoalInfo | null>;
-  /** goal 创建/编辑（PUT /v1/sessions/{id}/goal；已存在时须带 revision）。 */
+  /** goal 创建/编辑（`session/goal/set`；已存在时须带 revision）。 */
   setGoal(id: string, input: SetGoalInput): Promise<GoalInfo | null>;
-  /** goal 生命周期动作（POST /v1/sessions/{id}/goal/actions；revision 为乐观锁）。 */
+  /** goal 生命周期动作（`session/goal/action`；revision 为乐观锁）。 */
   goalAction(id: string, action: GoalAction, revision: number, reason?: string): Promise<GoalInfo | null>;
-  /** plan 模式读取（GET /v1/sessions/{id}/plan）。 */
+  /** plan 模式读取（`session/plan/get`）。 */
   getPlan(id: string): Promise<PlanInfo>;
-  /** plan 模式开关（POST /v1/sessions/{id}/plan；busy 时 pending=true 延迟到步骤边界）。 */
+  /** plan 模式开关（`session/plan/set`；busy 时 pending=true 延迟到步骤边界）。 */
   setPlan(id: string, active: boolean): Promise<PlanInfo>;
 }
 

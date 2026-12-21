@@ -83,7 +83,8 @@ async fn cancel_all_aborts_pending_and_records_cancelled() {
     let id = channels.push(approve_kind(), ReplySender::Approval(tx));
     assert_eq!(1, channels.pending_views().len());
 
-    assert_eq!(1, channels.cancel_all("cancelled"));
+    // 返回被撤回的 id，供上层推 `inputs.cancelled` 通知。
+    assert_eq!(vec![id.clone()], channels.cancel_all("cancelled"));
     assert!(channels.pending_views().is_empty(), "待回填表应被清空");
     // 答复端被 drop：内核等待端按 recv Err 走 `cancelled` 结局。
     assert!(rx.await.is_err(), "答复端应已 drop");
@@ -94,7 +95,7 @@ async fn cancel_all_aborts_pending_and_records_cancelled() {
         Err(ResolveError::AlreadyResolved)
     ));
     // 空表调用幂等。
-    assert_eq!(0, channels.cancel_all("cancelled"));
+    assert!(channels.cancel_all("cancelled").is_empty());
 }
 
 /// 回填晚到（答复端已 drop）时把幂等记录纠正为 `cancelled`。
@@ -121,6 +122,29 @@ async fn notices_fan_out_to_subscribers() {
     });
     let notice = rx.recv().await.expect("notice");
     assert_eq!("session_closed", notice.event_name());
+}
+
+/// 批量撤回帧：带被撤回的 requestId 列表，前端据此撤下审批卡（而非等会话关闭才清理）。
+#[tokio::test]
+async fn inputs_cancelled_notice_names_withdrawn_requests() {
+    let channels = SessionChannels::new(true);
+    let mut rx = channels.subscribe();
+    let id = channels.push(approve_kind(), approval_sender());
+    let withdrawn = channels.cancel_all("cancelled");
+    assert_eq!(vec![id.clone()], withdrawn);
+    channels.notice(SessionNotice::InputsCancelled {
+        request_ids: withdrawn,
+        reason: "interrupted".to_string(),
+    });
+    let notice = rx.recv().await.expect("notice");
+    assert_eq!("inputs_cancelled", notice.event_name());
+    match notice {
+        SessionNotice::InputsCancelled { request_ids, reason } => {
+            assert_eq!(vec![id], request_ids);
+            assert_eq!("interrupted", reason);
+        }
+        other => panic!("期望 inputs_cancelled，实际 {:?}", other.event_name()),
+    }
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //!
 //! 「model-visible means logged」：模型可见历史只能从 durable 日志投影（见 context.rs）。
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -43,6 +44,10 @@ pub enum SessionEvent {
     /// 压缩裁剪（`compaction/prune`）。
     /// log-only：投影不消费（视图级变换在请求装配期确定性重放）。
     CompactionPruned { pruned: u32, saved_tokens: u64 },
+    /// 图片卸载（`image/offload`）：溢出路径把 ToolResult 中的图片块换为占位文本。
+    /// log-only：投影不消费（视图级变换在请求装配期确定性重放）；落事件使
+    /// 「哪些图片已被卸载」跨重放可推导，不必每次请求重新估算。
+    ImageOffload { offloaded: u32, saved_tokens: u64 },
     /// 命令钩子被调用（`hook/invoked`）。log-only：投影不消费。
     HookInvoked {
         point: String,
@@ -368,10 +373,10 @@ impl SessionLog {
 
     /// 只读回放既有会话（不打开写句柄、不取写租约、不建目录）：
     /// 冷恢复枚举快照等「非写者」场景使用，避免与后续真正的写者实例冲突。
-    /// 日志文件不存在即 `NotFound`。
+    /// 日志文件不存在即 `NotFound`。压缩归档（`.jsonl.zst`）对回放透明。
     pub fn replay_only(sessions_dir: &Path, session_id: &str) -> io::Result<Self> {
         let dir = crate::paths::session_dir(sessions_dir, session_id);
-        let content = std::fs::read(crate::paths::session_log_file(&dir))?;
+        let content = crate::session_archive::read_log(&dir)?;
         let mut events = Vec::new();
         Self::replay_lines(&content, &mut events)?;
         Ok(Self {
@@ -414,6 +419,11 @@ impl SessionLog {
     fn attach(sessions_dir: &Path, session_id: &str) -> io::Result<Self> {
         let dir = crate::paths::session_dir(sessions_dir, session_id);
         std::fs::create_dir_all(&dir)?;
+        // 格式迁移（幂等）：旧版本文件名（`session.v0.jsonl` 等）重命名为当前版本。
+        // 失败不阻断打开（旧文件仍在，回放会按当前版本路径找不到 → 视为新会话）。
+        if let Err(error) = crate::session_archive::migrate_dir(&dir) {
+            tracing::warn!(dir = %dir.display(), %error, "会话日志格式迁移失败");
+        }
         // 跨进程写租约：同一会话目录的第二个写者在此被
         // 拒绝（内核锁，持有者死亡即自动释放，无陈旧锁）。
         let lease = crate::session_lock::SessionWriteLease::acquire(&dir).map_err(|err| {
@@ -444,6 +454,11 @@ impl SessionLog {
                 *lock(&log.torn_truncate_to) = Some(committed_bytes);
             }
         }
+        // 崩溃残留修复：进程被硬杀（server 重启 / 断电）会留下未闭合的
+        // `ToolCall`（kernel 来不及写 `ToolResult`）。恢复路径不补齐会让 UI 把
+        // 悬挂调用误判为「仍在运行」（busy=false 却无 turn_end），且后续请求
+        // 装配缺 `tool_result` 无法回放。以合成 aborted 结果补齐（durable、幂等）。
+        Self::repair_dangling_calls(&log);
         Ok(log)
     }
 
@@ -472,6 +487,103 @@ impl SessionLog {
             committed_bytes = line_end;
         }
         Ok(committed_bytes)
+    }
+
+    /// 回放后修复崩溃残留：为每个未闭合的 `ToolCall`（无同 id 的 `ToolResult`）
+    /// 追加一条合成的 aborted 结果；为每个未闭合的轮次（有 `TurnStart` 无
+    /// `TurnEnd`）按序补 `StepEnd`（仅当该轮有 step 活动且未闭合）与
+    /// `TurnEnd { reason: "cancelled" }`。正常恢复无残留时零写入；已在写租约内，
+    /// 与首个追加动作共享撕裂尾截断。
+    fn repair_dangling_calls(log: &SessionLog) {
+        let events = lock(&log.events).clone();
+        let mut calls: Vec<(u32, u32, ToolCall)> = Vec::new();
+        let mut results: HashSet<String> = HashSet::new();
+        // 轮次闭合状态：start 过的轮、已闭合的轮、每轮最大 step、已闭合的 step。
+        let mut turns_open: HashSet<u32> = HashSet::new();
+        let mut turns_closed: HashSet<u32> = HashSet::new();
+        let mut last_step: HashMap<u32, u32> = HashMap::new();
+        let mut steps_closed: HashSet<(u32, u32)> = HashSet::new();
+        for event in &events {
+            // 带 (turn, step) 的消息类事件统一抬高该轮最大 step（闭合轮次用）。
+            macro_rules! bump_step {
+                ($turn:expr, $step:expr) => {{
+                    let entry = last_step.entry($turn).or_insert($step);
+                    *entry = (*entry).max($step);
+                }};
+            }
+            match event {
+                SessionEvent::TurnStart { turn } => {
+                    turns_open.insert(*turn);
+                }
+                SessionEvent::StepEnd { turn, step } => {
+                    steps_closed.insert((*turn, *step));
+                }
+                SessionEvent::TurnEnd { turn, .. } => {
+                    turns_closed.insert(*turn);
+                }
+                SessionEvent::UserMessage { turn, step, .. }
+                | SessionEvent::AssistantMessage { turn, step, .. } => {
+                    bump_step!(*turn, *step);
+                }
+                SessionEvent::ToolCall { turn, step, call } => {
+                    calls.push((*turn, *step, call.clone()));
+                    bump_step!(*turn, *step);
+                }
+                SessionEvent::ToolResult { turn, step, result } => {
+                    results.insert(result.tool_call_id.clone());
+                    bump_step!(*turn, *step);
+                }
+                _ => {}
+            }
+        }
+        let dangling = calls.into_iter().filter(|(_, _, call)| !results.contains(&call.id));
+        for (turn, step, call) in dangling {
+            tracing::info!(
+                session_id = %log.session_id,
+                tool_call_id = %call.id,
+                name = %call.name,
+                "恢复时为崩溃残留的 tool_call 合成 aborted 结果"
+            );
+            log.append(SessionEvent::ToolResult {
+                turn,
+                step,
+                result: ToolResult::error(
+                    &call,
+                    "tool call aborted: session was interrupted before the tool result could be recorded",
+                ),
+            });
+        }
+        // 闭合未收尾的轮次（有 TurnStart 无 TurnEnd）：按 turn 序补缺失的
+        // StepEnd 与 TurnEnd（cancelled）。否则回放消费者（chatapp 等）把该轮
+        // 判为「仍在处理」，永远显示流式态。
+        let mut open_turns: Vec<u32> = turns_open
+            .iter()
+            .copied()
+            .filter(|turn| !turns_closed.contains(turn))
+            .collect();
+        open_turns.sort_unstable();
+        for turn in open_turns {
+            if let Some(step) = last_step.get(&turn) {
+                if !steps_closed.contains(&(turn, *step)) {
+                    tracing::info!(
+                        session_id = %log.session_id,
+                        turn,
+                        step,
+                        "恢复时为崩溃残留的轮次合成 step_end"
+                    );
+                    log.append(SessionEvent::StepEnd { turn, step: *step });
+                }
+            }
+            tracing::info!(
+                session_id = %log.session_id,
+                turn,
+                "恢复时为崩溃残留的轮次合成 turn_end(cancelled)"
+            );
+            log.append(SessionEvent::TurnEnd {
+                turn,
+                reason: "cancelled".to_string(),
+            });
+        }
     }
 
     /// 内存态日志（测试用，不落盘）。
@@ -585,9 +697,17 @@ impl SessionLog {
     ///
     /// Windows 上未关闭的句柄会让 `remove_dir_all` 报「目录不是空的」（写句柄
     /// 与锁句柄都须先释放）；关闭后 `append` 退化为仅内存投影。
+    /// 关闭前按阈值尝试压缩归档（`ONION_SESSION_ARCHIVE_BYTES`，0 = 关闭）。
     pub fn close(&self) {
         *lock(&self.file) = None;
         *lock(&self.lease) = None;
+    }
+
+    /// 按阈值压缩归档本会话日志（幂等；已压缩或未超阈值返回 false）。
+    ///
+    /// 调用方须先 `close()`（释放写句柄），否则 Windows 上删除原文件会失败。
+    pub fn archive(&self, session_dir: &Path, threshold_bytes: u64) -> io::Result<bool> {
+        crate::session_archive::archive_if_large(session_dir, threshold_bytes)
     }
 }
 
