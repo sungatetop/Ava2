@@ -178,7 +178,9 @@ fn data_home() -> PathBuf {
 /// 定位 onion-server 二进制。
 ///
 /// - 开发态（debug_assertions）：`<src-tauri>/resources/onion-server[.exe]`。
-/// - 打包态：`resource_dir()/onion-server[.exe]`（与 tauri.conf.json 的 bundle.resources 一致）。
+/// - 打包态：`resource_dir()/resources/onion-server[.exe]`——Tauri v2 打包
+///   `bundle.resources` 字符串条目时保留相对 `src-tauri` 的路径前缀（实测
+///   NSIS/MSI 安装结构为 `<安装目录>/resources/...`），因此需补 `resources` 段。
 fn resolve_binary_path(app: &AppHandle) -> PathBuf {
     let exe_name = if cfg!(windows) {
         "onion-server.exe"
@@ -199,6 +201,7 @@ fn resolve_binary_path(app: &AppHandle) -> PathBuf {
         app.path()
             .resource_dir()
             .unwrap_or_default()
+            .join("resources")
             .join(exe_name)
     }
 }
@@ -206,7 +209,10 @@ fn resolve_binary_path(app: &AppHandle) -> PathBuf {
 /// 定位内置默认 App 目录（`apps/` 子目录，与边车二进制同资源根）。
 ///
 /// - 开发态（debug_assertions）：`<src-tauri>/resources/apps`。
-/// - 打包态：`resource_dir()/apps`（tauri.conf.json 的 bundle.resources 一并打包）。
+/// - 打包态：`resource_dir()/resources/apps`——Tauri v2 对字符串形式
+///   `bundle.resources` 保留相对路径（含 `resources/` 前缀），见
+///   `resolve_binary_path` 注释；v2 的 map 重映射形式会把 `**` 通配的
+///   子目录结构扁平化，不可用。
 /// 目录不存在返回 None（dev 未构建 App 产物时正常）。
 fn bundled_apps_dir(app: &AppHandle) -> Option<PathBuf> {
     #[cfg(debug_assertions)]
@@ -216,7 +222,11 @@ fn bundled_apps_dir(app: &AppHandle) -> Option<PathBuf> {
     };
 
     #[cfg(not(debug_assertions))]
-    let root = app.path().resource_dir().unwrap_or_default();
+    let root = app
+        .path()
+        .resource_dir()
+        .unwrap_or_default()
+        .join("resources");
 
     let dir = normalize_windows_path(root.join("apps"));
     if dir.is_dir() { Some(dir) } else { None }
